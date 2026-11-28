@@ -152,16 +152,46 @@ function normalizeMap(rawMap) {
         throw new Error('地图尺寸无效');
     }
 
-    const obstacles = Array.isArray(rawMap.obstacles)
+    const rawObstacles = Array.isArray(rawMap.obstacles)
         ? rawMap.obstacles.filter(isValidPoint).map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
         : [];
     const patrolPoints = Array.isArray(rawMap.patrol_points)
         ? rawMap.patrol_points.filter(isValidPoint).map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
         : [];
 
+    // 后端优先返回 grid：1 表示障碍物，0 表示空地；没有 grid 时兼容旧的 obstacles 列表
+    const rawGrid = Array.isArray(rawMap.grid) ? rawMap.grid : null;
+    const grid = [];
+    for (let y = 0; y < height; y += 1) {
+        const sourceRow = rawGrid && Array.isArray(rawGrid[y]) ? rawGrid[y] : [];
+        const row = [];
+        for (let x = 0; x < width; x += 1) {
+            row.push(Number(sourceRow[x]) === 1 ? 1 : 0);
+        }
+        grid.push(row);
+    }
+
+    if (!rawGrid) {
+        rawObstacles.forEach(([x, y]) => {
+            if (x >= 0 && x < width && y >= 0 && y < height) {
+                grid[y][x] = 1;
+            }
+        });
+    }
+
+    const obstacles = [];
+    grid.forEach((row, y) => {
+        row.forEach((cell, x) => {
+            if (cell === 1) {
+                obstacles.push([x, y]);
+            }
+        });
+    });
+
     return {
         width,
         height,
+        grid,
         obstacles,
         patrolPoints,
     };
@@ -215,8 +245,15 @@ async function apiRequest(path, options = {}) {
     }
 
     if (!response.ok || !payload || payload.code !== 0) {
-        const message = payload && typeof payload.message === 'string' && payload.message.trim()
-            ? payload.message
+        const rawMessage = payload && (
+            typeof payload.message === 'string'
+                ? payload.message
+                : typeof payload.msg === 'string'
+                    ? payload.msg
+                    : ''
+        );
+        const message = rawMessage && rawMessage.trim()
+            ? rawMessage
             : `请求失败（HTTP ${response.status}）`;
         const code = payload && typeof payload.code === 'number' ? payload.code : response.status;
         throw new ApiError(message, code, payload ? payload.data : null);
@@ -311,10 +348,29 @@ function drawBackgroundAndGrid(context, pixelWidth, pixelHeight, columns, rows) 
     context.strokeRect(0.5, 0.5, pixelWidth - 1, pixelHeight - 1);
 }
 
-function drawObstacles(context, obstacles) {
-    context.fillStyle = '#334155';
-    obstacles.forEach(([x, y]) => {
-        context.fillRect(x * CELL + 3, y * CELL + 3, CELL - 6, CELL - 6);
+function drawObstacles(context, grid) {
+    if (!Array.isArray(grid)) {
+        return;
+    }
+
+    context.fillStyle = '#9ca3af';
+    context.strokeStyle = '#6b7280';
+    context.lineWidth = 1;
+
+    grid.forEach((row, y) => {
+        if (!Array.isArray(row)) {
+            return;
+        }
+        row.forEach((cell, x) => {
+            if (Number(cell) !== 1) {
+                return;
+            }
+            const pixelX = x * CELL + 3;
+            const pixelY = y * CELL + 3;
+            const size = CELL - 6;
+            context.fillRect(pixelX, pixelY, size, size);
+            context.strokeRect(pixelX + 0.5, pixelY + 0.5, size - 1, size - 1);
+        });
     });
 }
 
@@ -453,10 +509,49 @@ function drawScene() {
 
     // 绘制顺序固定：背景 → 网格线 → 障碍 → 巡检点 → 路径预览 → 机器人
     drawBackgroundAndGrid(context, pixelWidth, pixelHeight, map.width, map.height);
-    drawObstacles(context, map.obstacles);
+    drawObstacles(context, map.grid);
     drawPatrolPoints(context, map.patrolPoints);
     drawPathPreview(context);
     drawRobot(context, state.robot);
+}
+
+function normalizeRobot(rawRobot) {
+    if (!isPlainObject(rawRobot)) {
+        return rawRobot;
+    }
+
+    // 后端使用 dir/status，前端面板使用 heading/state，这里做一次兼容转换
+    const robot = { ...rawRobot };
+    if (typeof robot.heading !== 'string' && typeof robot.dir === 'string') {
+        robot.heading = robot.dir;
+    }
+    if (typeof robot.state !== 'string' && typeof robot.status === 'string') {
+        robot.state = robot.status;
+    }
+    return robot;
+}
+
+function getSensor(robot) {
+    if (isPlainObject(robot.sensor)) {
+        return robot.sensor;
+    }
+    if (!state.map || !Array.isArray(state.map.grid)) {
+        return null;
+    }
+
+    const [dx, dy] = HEADING_VECTORS[robot.heading] || HEADING_VECTORS.N;
+    const frontX = Number(robot.x) + dx;
+    const frontY = Number(robot.y) + dy;
+
+    if (!Number.isFinite(frontX) || !Number.isFinite(frontY)
+        || frontX < 0 || frontY < 0
+        || frontX >= state.map.width || frontY >= state.map.height) {
+        return { front: 'boundary', distance: 1 };
+    }
+    if (state.map.grid[frontY][frontX] === 1) {
+        return { front: 'obstacle', distance: 1 };
+    }
+    return { front: 'clear', distance: null };
 }
 
 function updateRobotPanel(robot) {
@@ -466,9 +561,11 @@ function updateRobotPanel(robot) {
         ? `(${formatNumber(robotX)}, ${formatNumber(robotY)})`
         : '--';
 
-    elements.robotHeading.textContent = HEADING_LABELS[robot.heading] || '未知';
-    elements.robotState.textContent = STATE_LABELS[robot.state] || '未知';
-    elements.robotState.dataset.state = robot.state || 'idle';
+    const heading = robot.heading || robot.dir || '';
+    const robotState = robot.state || robot.status || 'idle';
+    elements.robotHeading.textContent = HEADING_LABELS[heading] || '未知';
+    elements.robotState.textContent = STATE_LABELS[robotState] || '未知';
+    elements.robotState.dataset.state = robotState;
 
     const battery = Number(robot.battery);
     if (Number.isFinite(battery)) {
@@ -504,7 +601,7 @@ function updateRobotPanel(robot) {
     elements.robotReason.hidden = reason === '';
     elements.robotReason.textContent = reason ? `异常原因：${reason}` : '';
 
-    const sensor = isPlainObject(robot.sensor) ? robot.sensor : {};
+    const sensor = getSensor(robot) || {};
     elements.sensorFront.textContent = SENSOR_FRONT_LABELS[sensor.front] || '未知';
     elements.sensorFront.dataset.front = sensor.front || 'unknown';
 
@@ -526,7 +623,8 @@ function clearPathPreview(updateStatus = true) {
     drawScene();
 }
 
-function applyRobotState(robot) {
+function applyRobotState(rawRobot) {
+    const robot = normalizeRobot(rawRobot);
     if (!isPlainObject(robot)) {
         return;
     }
@@ -628,28 +726,35 @@ async function sendCommand(payload, successMessage) {
     try {
         const result = await apiRequest(API.command, { method: 'POST', body: payload });
         const data = result.data;
+        const robot = isPlainObject(data) && isPlainObject(data.robot) ? data.robot : data;
 
-        if (isPlainObject(data) && isPlainObject(data.robot)) {
-            applyRobotState(data.robot);
-        }
-
-        if (!isPlainObject(data) || data.success !== true) {
-            clearPathPreview();
-            showToast(result.message || '操作未成功', 'error');
-            return;
+        // 后端成功时可能直接返回 robot，也可能包在 data.robot 中
+        if (isPlainObject(robot) && robot.x !== undefined && robot.y !== undefined) {
+            applyRobotState(robot);
         }
 
         setConnectionStatus('online');
         clearPathPreview();
 
-        const backendMessage = typeof result.message === 'string' ? result.message : '';
-        const message = backendMessage && backendMessage.trim().toLowerCase() !== 'ok'
+        const rawMessage = typeof result.message === 'string'
+            ? result.message
+            : typeof result.msg === 'string'
+                ? result.msg
+                : '';
+        const backendMessage = rawMessage.trim();
+        const message = backendMessage && !['ok', 'success'].includes(backendMessage.toLowerCase())
             ? backendMessage
             : successMessage;
         showToast(message, 'success');
     } catch (error) {
-        if (error instanceof ApiError && isPlainObject(error.data) && isPlainObject(error.data.robot)) {
-            applyRobotState(error.data.robot);
+        const data = error instanceof ApiError ? error.data : null;
+        const robot = isPlainObject(data)
+            ? (isPlainObject(data.robot) ? data.robot : data)
+            : null;
+
+        // 失败时后端同样会带回机器人状态，保证面板与真实位置一致
+        if (isPlainObject(robot) && robot.x !== undefined && robot.y !== undefined) {
+            applyRobotState(robot);
         }
         if (error instanceof ApiError && error.code === 0) {
             setConnectionStatus('offline');
