@@ -6,6 +6,78 @@
 
 <!-- CUSTOM-RULES:BEGIN -->
 
-<!-- 可填写前端特有的约定，例如页面目录、地图绘制方式和联调检查。 -->
+## 协作方式
+
+本项目为个人项目，不设组员分工。前端由 AI agent 按本文件约定实现，人工负责需求确认、结果验收和 Git 提交。agent 每次改动后必须通过「联调检查」全部条目，再由人工提交。agent 不得自行扩大范围（例如改后端接口、加框架、加依赖）。
+
+## 页面目录与职责
+
+只维护以下三个文件，不新增构建配置、不引入 npm 包：
+
+- `frontend/index.html`：页面骨架。地图区、状态面板、传感器面板、方向键、步数输入、巡检按钮、提示条。
+- `frontend/style.css`：全部样式。变量集中在 `:root`，窄屏下地图自适应（`max-width: 100%`）。
+- `frontend/app.js`：全部逻辑。Canvas 绘制、接口请求、事件绑定、400ms 轮询。
+
+后端目录 `backend/` 只读，不得修改；接口字段以本文档「接口约定」为准。
+
+## 技术栈约束
+
+- 原生 HTML + CSS + JavaScript，Canvas 2D 绘制，不使用框架、不使用构建工具、不引 CDN。
+- 请求一律使用相对路径 `/api/...`，禁止写死 `http://localhost:8000` 或任何域名、端口。
+- 文本写入用 `textContent`，禁止用 `innerHTML` 拼接接口返回的数据。
+- 注释用中文，不留 `TODO`、占位符和调试用 `console.log`。
+
+## 地图绘制方式
+
+- 网格：20 列 × 12 行，单格 `CELL = 32` px，画布尺寸为 `width * CELL` × `height * CELL`。
+- 坐标：原点在左上角，`x` 向右增大、`y` 向下增大，一格为 1 单位；像素换算为 `x * CELL`、`y * CELL`。
+- 绘制顺序固定为：背景 → 网格线 → 障碍 → 巡检点 → 路径预览 → 机器人。后画的覆盖先画的。
+- 障碍：深色方块（`#334155`），内缩 3px 绘制，与可通行区域明显区分。
+- 巡检点：橙色（`#f59e0b`）圆圈，半径 `CELL / 3`，圆心写 1、2、3… 序号，`textAlign = "center"`、`textBaseline = "middle"`。
+- 机器人：圆点 + 一条朝向短线。状态色固定映射：`idle` 蓝 `#2563eb`、`moving` 绿 `#059669`、`patrolling` 紫 `#7c3aed`、`blocked` 红 `#dc2626`、`done` 绿 `#059669`。
+- 路径预览：蓝色（`rgba(37,99,235,.55)`）虚线，`setLineDash([5,4])`，画完必须复位 `setLineDash([])`。
+- 点击地图换算格子时，要用 `canvas.getBoundingClientRect()` 与 `canvas.width / rect.width` 缩放，避免 CSS 缩放导致坐标偏移。
+
+## 接口调用约定
+
+统一响应体 `{ "code": 0, "message": "ok", "data": ... }`；失败时 HTTP 400，`code` 为 `4xxx`，`message` 直接展示给用户。
+
+| 用途 | 请求 | 关键字段 |
+| --- | --- | --- |
+| 健康检查 | `GET /api/health` | `data.status` |
+| 获取地图 | `GET /api/map` | `width`、`height`、`obstacles`、`patrol_points`、`robot_start` |
+| 获取状态 | `GET /api/robot` | `x`、`y`、`heading`、`state`、`battery`、`reason`、`patrol_progress`、`sensor` |
+| 手动控制 | `POST /api/robot/command` | `{"command":"move","direction":"up|down|left|right","steps":1-20}` |
+| 巡检控制 | `POST /api/robot/command` | `{"command":"start_patrol"}` / `{"command":"stop"}` / `{"command":"reset"}` |
+| 路径规划 | `GET /api/robot/path?x=&y=` | `reachable`、`path` |
+
+- 轮询间隔固定 400ms，只轮询 `GET /api/robot`。
+- 指令请求的 `Content-Type` 必须为 `application/json`。
+- 接口失败时若 `data.robot` 存在，要同步刷新面板，不能只弹提示。
+
+## 显示文案映射
+
+| 字段 | 映射 |
+| --- | --- |
+| `heading` | N 北 / E 东 / S 南 / W 西 |
+| `state` | idle 待命 / moving 移动中 / patrolling 巡检中 / blocked 受阻 / done 巡检完成 |
+| `sensor.front` | clear 畅通 / obstacle 障碍物 / boundary 边界 |
+| `sensor.distance` | 为 `null` 显示「畅通无阻」，否则显示「N 格」 |
+| `patrol_progress` | 显示「reached/total 个巡检点」 |
+## 联调检查（每次改动后逐条确认）
+
+1. 打开页面能看到 20×12 网格、深色障碍、4 个橙色编号巡检点、蓝色机器人。
+2. 点方向键机器人移动，位置、朝向、电量同步更新。
+3. 连续向上移动会提示「已到达地图边界」，机器人停在边界，不越界。
+4. 点击远处可通行格子出现蓝色虚线路径并提示步数；点击障碍格提示「不可达」。
+5. 点「开始巡检」机器人按 1→2→3→4 顺序走完，进度到 4/4，状态变「巡检完成」。
+6. 点「复位」机器人回到 (1,1)，电量恢复 100。
+7. 开发者工具 Network 面板无 404、无未捕获异常；源码中 `grep -rn "localhost" frontend/` 无命中。
+
+## 提交约定
+
+- 一次提交只做一件事，标题用 `<类型>(frontend): <说明>`，例如 `feat(frontend): 增加点击地图路径预览`。
+- 提交前执行 `git status --short` 与 `git diff --cached` 检查，禁止提交 `node_modules`、`.DS_Store`、调试日志。
+- 不提交任何密钥、令牌或真实环境配置
 
 <!-- CUSTOM-RULES:END -->

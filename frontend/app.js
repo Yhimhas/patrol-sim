@@ -1,0 +1,846 @@
+'use strict';
+
+/** 单格像素尺寸 */
+const CELL = 32;
+/** 状态轮询间隔（毫秒） */
+const POLL_INTERVAL = 400;
+/** 提示条自动清空时间（毫秒） */
+const TOAST_DURATION = 4000;
+/** 单次请求超时时间（毫秒） */
+const REQUEST_TIMEOUT = 8000;
+/** 地图尚未加载时的占位尺寸 */
+const DEFAULT_MAP_SIZE = { width: 20, height: 12 };
+
+/** 所有接口均使用相对路径，避免写死域名和端口 */
+const API = {
+    map: '/api/map',
+    robot: '/api/robot',
+    command: '/api/robot/command',
+    path: (x, y) => `/api/robot/path?x=${encodeURIComponent(x)}&y=${encodeURIComponent(y)}`,
+};
+
+const HEADING_LABELS = {
+    N: '北',
+    E: '东',
+    S: '南',
+    W: '西',
+};
+
+const STATE_LABELS = {
+    idle: '待命',
+    moving: '移动中',
+    patrolling: '巡检中',
+    blocked: '受阻',
+    done: '巡检完成',
+};
+
+const STATE_COLORS = {
+    idle: '#2563eb',
+    moving: '#059669',
+    patrolling: '#7c3aed',
+    blocked: '#dc2626',
+    done: '#059669',
+};
+
+const SENSOR_FRONT_LABELS = {
+    clear: '畅通',
+    obstacle: '障碍物',
+    boundary: '边界',
+};
+
+const HEADING_VECTORS = {
+    N: [0, -1],
+    E: [1, 0],
+    S: [0, 1],
+    W: [-1, 0],
+};
+
+const DIRECTION_LABELS = {
+    up: '上',
+    down: '下',
+    left: '左',
+    right: '右',
+};
+
+const CONNECTION_LABELS = {
+    loading: '正在连接',
+    online: '已连接',
+    offline: '连接异常',
+};
+
+const elements = {
+    canvas: document.getElementById('map'),
+    mapMeta: document.getElementById('map-meta'),
+    mapOverlay: document.getElementById('map-overlay'),
+    mapOverlayText: document.getElementById('map-overlay-text'),
+    retryButton: document.getElementById('retry-button'),
+    pathStatus: document.getElementById('path-status'),
+    clearPathButton: document.getElementById('clear-path-button'),
+    connection: document.getElementById('connection'),
+    connectionText: document.getElementById('connection-text'),
+    robotState: document.getElementById('robot-state'),
+    robotPosition: document.getElementById('robot-position'),
+    robotHeading: document.getElementById('robot-heading'),
+    robotBattery: document.getElementById('robot-battery'),
+    batteryTrack: document.getElementById('battery-track'),
+    batteryFill: document.getElementById('battery-fill'),
+    patrolProgress: document.getElementById('patrol-progress'),
+    patrolTrack: document.getElementById('patrol-track'),
+    patrolFill: document.getElementById('patrol-fill'),
+    robotReason: document.getElementById('robot-reason'),
+    sensorFront: document.getElementById('sensor-front'),
+    sensorDistance: document.getElementById('sensor-distance'),
+    stepsInput: document.getElementById('steps'),
+    directionButtons: Array.from(document.querySelectorAll('[data-direction]')),
+    controlButtons: Array.from(document.querySelectorAll('[data-control-button]')),
+    startPatrolButton: document.getElementById('start-patrol-button'),
+    stopPatrolButton: document.getElementById('stop-patrol-button'),
+    resetRobotButton: document.getElementById('reset-robot-button'),
+    toast: document.getElementById('toast'),
+};
+
+const state = {
+    map: null,
+    robot: null,
+    path: [],
+    pathRequestId: 0,
+    commandVersion: 0,
+    pollTimer: null,
+    pollInFlight: false,
+    controlsDisabled: false,
+    connection: 'loading',
+    toastTimer: null,
+};
+
+/** 统一的接口异常类型，便于在页面中区分业务错误和网络错误 */
+class ApiError extends Error {
+    constructor(message, code = 0, data = null) {
+        super(message);
+        this.name = 'ApiError';
+        this.code = code;
+        this.data = data;
+    }
+}
+
+function isPlainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidPoint(point) {
+    return Array.isArray(point)
+        && point.length >= 2
+        && Number.isFinite(Number(point[0]))
+        && Number.isFinite(Number(point[1]));
+}
+
+function formatNumber(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) {
+        return '--';
+    }
+    return Number.isInteger(number) ? String(number) : String(Number(number.toFixed(1)));
+}
+
+function normalizeMap(rawMap) {
+    if (!isPlainObject(rawMap)) {
+        throw new Error('地图数据格式不正确');
+    }
+
+    const width = Number(rawMap.width);
+    const height = Number(rawMap.height);
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
+        throw new Error('地图尺寸无效');
+    }
+
+    const obstacles = Array.isArray(rawMap.obstacles)
+        ? rawMap.obstacles.filter(isValidPoint).map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
+        : [];
+    const patrolPoints = Array.isArray(rawMap.patrol_points)
+        ? rawMap.patrol_points.filter(isValidPoint).map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
+        : [];
+
+    return {
+        width,
+        height,
+        obstacles,
+        patrolPoints,
+    };
+}
+
+function getErrorMessage(error) {
+    if (error instanceof ApiError && error.message) {
+        return error.message;
+    }
+    if (error instanceof Error && error.message) {
+        return error.message;
+    }
+    return '操作失败，请稍后重试';
+}
+
+/**
+ * 统一请求封装：自动添加 JSON 头、处理超时、解析统一响应体。
+ * 业务失败和网络异常都会抛出 ApiError，由调用方统一展示。
+ */
+async function apiRequest(path, options = {}) {
+    const method = options.method || 'GET';
+    const headers = { Accept: 'application/json' };
+    const requestOptions = { method, headers };
+
+    if (options.body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        requestOptions.body = JSON.stringify(options.body);
+    }
+
+    const controller = new AbortController();
+    requestOptions.signal = controller.signal;
+    const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+
+    let response;
+    try {
+        response = await fetch(path, requestOptions);
+    } catch (error) {
+        if (error && error.name === 'AbortError') {
+            throw new ApiError('请求超时，请检查后端服务', 0, null);
+        }
+        throw new ApiError('后端连接失败，请确认后端服务已启动', 0, null);
+    } finally {
+        window.clearTimeout(timeoutId);
+    }
+
+    let payload;
+    try {
+        payload = await response.json();
+    } catch (error) {
+        throw new ApiError(`后端连接失败：返回数据格式异常（HTTP ${response.status}）`, 0, null);
+    }
+
+    if (!response.ok || !payload || payload.code !== 0) {
+        const message = payload && typeof payload.message === 'string' && payload.message.trim()
+            ? payload.message
+            : `请求失败（HTTP ${response.status}）`;
+        const code = payload && typeof payload.code === 'number' ? payload.code : response.status;
+        throw new ApiError(message, code, payload ? payload.data : null);
+    }
+
+    return payload;
+}
+
+function showToast(message, type = 'info') {
+    const text = typeof message === 'string' && message.trim() ? message : '操作完成';
+    const tone = type === 'success' || type === 'error' || type === 'info' ? type : 'info';
+
+    elements.toast.textContent = text;
+    elements.toast.classList.remove('success', 'error', 'info');
+    elements.toast.classList.add(tone, 'show');
+
+    window.clearTimeout(state.toastTimer);
+    state.toastTimer = window.setTimeout(() => {
+        elements.toast.classList.remove('show');
+    }, TOAST_DURATION);
+}
+
+function setConnectionStatus(status) {
+    const previous = state.connection;
+    state.connection = status;
+    elements.connection.dataset.status = status;
+    elements.connectionText.textContent = CONNECTION_LABELS[status] || '未知状态';
+
+    if (status === 'online' && previous === 'offline') {
+        showToast('后端连接已恢复', 'success');
+    }
+}
+
+function showMapOverlay(message, showRetry) {
+    elements.mapOverlay.hidden = false;
+    elements.mapOverlayText.textContent = message;
+    elements.retryButton.hidden = !showRetry;
+}
+
+function hideMapOverlay() {
+    elements.mapOverlay.hidden = true;
+}
+
+function setControlsDisabled(disabled) {
+    state.controlsDisabled = disabled;
+    elements.controlButtons.forEach((button) => {
+        button.disabled = disabled;
+    });
+    elements.stepsInput.disabled = disabled;
+    elements.clearPathButton.disabled = disabled;
+}
+
+function initializeCanvas(map) {
+    elements.canvas.width = map.width * CELL;
+    elements.canvas.height = map.height * CELL;
+    elements.canvas.setAttribute('aria-label', `二维厂区地图，${map.width} 列 ${map.height} 行`);
+    elements.mapMeta.textContent = `${map.width} × ${map.height} 网格 · 单格 ${CELL}px`;
+}
+
+function drawBackgroundAndGrid(context, pixelWidth, pixelHeight, columns, rows) {
+    context.clearRect(0, 0, pixelWidth, pixelHeight);
+    context.fillStyle = '#f8fafc';
+    context.fillRect(0, 0, pixelWidth, pixelHeight);
+
+    // 极浅的交替底色，让网格层次更清楚
+    for (let row = 0; row < rows; row += 1) {
+        for (let column = 0; column < columns; column += 1) {
+            if ((row + column) % 2 === 0) {
+                context.fillStyle = '#f3f7fb';
+                context.fillRect(column * CELL, row * CELL, CELL, CELL);
+            }
+        }
+    }
+
+    context.strokeStyle = '#dbe4ef';
+    context.lineWidth = 1;
+    context.beginPath();
+    for (let column = 0; column <= columns; column += 1) {
+        const pixelX = column * CELL + 0.5;
+        context.moveTo(pixelX, 0);
+        context.lineTo(pixelX, pixelHeight);
+    }
+    for (let row = 0; row <= rows; row += 1) {
+        const pixelY = row * CELL + 0.5;
+        context.moveTo(0, pixelY);
+        context.lineTo(pixelWidth, pixelY);
+    }
+    context.stroke();
+
+    context.strokeStyle = '#cbd5e1';
+    context.lineWidth = 1;
+    context.strokeRect(0.5, 0.5, pixelWidth - 1, pixelHeight - 1);
+}
+
+function drawObstacles(context, obstacles) {
+    context.fillStyle = '#334155';
+    obstacles.forEach(([x, y]) => {
+        context.fillRect(x * CELL + 3, y * CELL + 3, CELL - 6, CELL - 6);
+    });
+}
+
+function drawPatrolPoints(context, patrolPoints) {
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.font = `700 ${Math.round(CELL * 0.38)}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+
+    patrolPoints.forEach(([x, y], index) => {
+        const centerX = x * CELL + CELL / 2;
+        const centerY = y * CELL + CELL / 2;
+
+        context.beginPath();
+        context.arc(centerX, centerY, CELL / 3, 0, Math.PI * 2);
+        context.fillStyle = '#f59e0b';
+        context.fill();
+        context.lineWidth = 2;
+        context.strokeStyle = '#ffffff';
+        context.stroke();
+
+        context.fillStyle = '#ffffff';
+        context.fillText(String(index + 1), centerX, centerY + 1);
+    });
+}
+
+function drawPathPreview(context) {
+    if (state.path.length === 0) {
+        return;
+    }
+
+    context.save();
+    context.strokeStyle = 'rgba(37,99,235,.55)';
+    context.fillStyle = 'rgba(37,99,235,.75)';
+    context.lineWidth = 3;
+    context.lineJoin = 'round';
+    context.lineCap = 'round';
+    context.setLineDash([5,4]);
+
+    if (state.path.length > 1) {
+        context.beginPath();
+        state.path.forEach(([x, y], index) => {
+            const centerX = x * CELL + CELL / 2;
+            const centerY = y * CELL + CELL / 2;
+            if (index === 0) {
+                context.moveTo(centerX, centerY);
+            } else {
+                context.lineTo(centerX, centerY);
+            }
+        });
+        context.stroke();
+    }
+
+    // 绘制完成后立即复位虚线
+    context.setLineDash([]);
+
+    const [endX, endY] = state.path[state.path.length - 1];
+    context.beginPath();
+    context.arc(endX * CELL + CELL / 2, endY * CELL + CELL / 2, 4.5, 0, Math.PI * 2);
+    context.fill();
+    context.restore();
+}
+
+function drawRobot(context, robot) {
+    if (!isPlainObject(robot)) {
+        return;
+    }
+
+    const robotX = Number(robot.x);
+    const robotY = Number(robot.y);
+    if (!Number.isFinite(robotX) || !Number.isFinite(robotY)) {
+        return;
+    }
+
+    const centerX = robotX * CELL + CELL / 2;
+    const centerY = robotY * CELL + CELL / 2;
+    const color = STATE_COLORS[robot.state] || STATE_COLORS.idle;
+    const [directionX, directionY] = HEADING_VECTORS[robot.heading] || HEADING_VECTORS.N;
+
+    // 机器人阴影
+    context.beginPath();
+    context.arc(centerX + 1, centerY + 2, CELL * 0.32, 0, Math.PI * 2);
+    context.fillStyle = 'rgba(15, 23, 42, .14)';
+    context.fill();
+
+    // 朝向短线先画，机身会覆盖短线内侧
+    context.beginPath();
+    context.moveTo(centerX, centerY);
+    context.lineTo(centerX + directionX * CELL * 0.48, centerY + directionY * CELL * 0.48);
+    context.strokeStyle = color;
+    context.lineWidth = 3.5;
+    context.lineCap = 'round';
+    context.stroke();
+
+    // 机器人圆点
+    context.beginPath();
+    context.arc(centerX, centerY, CELL * 0.3, 0, Math.PI * 2);
+    context.fillStyle = color;
+    context.fill();
+    context.lineWidth = 2.5;
+    context.strokeStyle = '#ffffff';
+    context.stroke();
+
+    context.beginPath();
+    context.arc(centerX, centerY, 2.4, 0, Math.PI * 2);
+    context.fillStyle = '#ffffff';
+    context.fill();
+}
+
+function drawPlaceholder(context, canvas) {
+    const pixelWidth = DEFAULT_MAP_SIZE.width * CELL;
+    const pixelHeight = DEFAULT_MAP_SIZE.height * CELL;
+
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+    }
+
+    drawBackgroundAndGrid(context, pixelWidth, pixelHeight, DEFAULT_MAP_SIZE.width, DEFAULT_MAP_SIZE.height);
+}
+
+function drawScene() {
+    const canvas = elements.canvas;
+    const context = canvas.getContext('2d');
+    if (!context) {
+        return;
+    }
+
+    const map = state.map;
+    if (!map) {
+        drawPlaceholder(context, canvas);
+        return;
+    }
+
+    const pixelWidth = map.width * CELL;
+    const pixelHeight = map.height * CELL;
+
+    // 绘制顺序固定：背景 → 网格线 → 障碍 → 巡检点 → 路径预览 → 机器人
+    drawBackgroundAndGrid(context, pixelWidth, pixelHeight, map.width, map.height);
+    drawObstacles(context, map.obstacles);
+    drawPatrolPoints(context, map.patrolPoints);
+    drawPathPreview(context);
+    drawRobot(context, state.robot);
+}
+
+function updateRobotPanel(robot) {
+    const robotX = Number(robot.x);
+    const robotY = Number(robot.y);
+    elements.robotPosition.textContent = Number.isFinite(robotX) && Number.isFinite(robotY)
+        ? `(${formatNumber(robotX)}, ${formatNumber(robotY)})`
+        : '--';
+
+    elements.robotHeading.textContent = HEADING_LABELS[robot.heading] || '未知';
+    elements.robotState.textContent = STATE_LABELS[robot.state] || '未知';
+    elements.robotState.dataset.state = robot.state || 'idle';
+
+    const battery = Number(robot.battery);
+    if (Number.isFinite(battery)) {
+        const clampedBattery = Math.min(100, Math.max(0, battery));
+        elements.robotBattery.textContent = `${formatNumber(battery)}%`;
+        elements.batteryFill.style.width = `${clampedBattery}%`;
+        elements.batteryFill.dataset.level = clampedBattery <= 20 ? 'low' : clampedBattery <= 50 ? 'medium' : 'high';
+        elements.batteryTrack.setAttribute('aria-valuenow', String(Math.round(clampedBattery)));
+    } else {
+        elements.robotBattery.textContent = '--';
+        elements.batteryFill.style.width = '0%';
+        elements.batteryFill.dataset.level = 'low';
+        elements.batteryTrack.setAttribute('aria-valuenow', '0');
+    }
+
+    const progress = isPlainObject(robot.patrol_progress) ? robot.patrol_progress : {};
+    const reached = Number(progress.reached);
+    const total = Number(progress.total);
+    const hasProgress = Number.isFinite(reached) && Number.isFinite(total);
+    const safeReached = hasProgress ? Math.max(0, reached) : 0;
+    const safeTotal = hasProgress ? Math.max(0, total) : 0;
+
+    elements.patrolProgress.textContent = hasProgress
+        ? `${formatNumber(safeReached)}/${formatNumber(safeTotal)} 个巡检点`
+        : '--';
+    elements.patrolFill.style.width = safeTotal > 0
+        ? `${Math.min(100, Math.max(0, (safeReached / safeTotal) * 100))}%`
+        : '0%';
+    elements.patrolTrack.setAttribute('aria-valuemax', String(safeTotal));
+    elements.patrolTrack.setAttribute('aria-valuenow', String(safeReached));
+
+    const reason = typeof robot.reason === 'string' ? robot.reason.trim() : '';
+    elements.robotReason.hidden = reason === '';
+    elements.robotReason.textContent = reason ? `异常原因：${reason}` : '';
+
+    const sensor = isPlainObject(robot.sensor) ? robot.sensor : {};
+    elements.sensorFront.textContent = SENSOR_FRONT_LABELS[sensor.front] || '未知';
+    elements.sensorFront.dataset.front = sensor.front || 'unknown';
+
+    if (sensor.distance === null) {
+        elements.sensorDistance.textContent = '畅通无阻';
+    } else if (sensor.distance !== undefined && Number.isFinite(Number(sensor.distance))) {
+        elements.sensorDistance.textContent = `${formatNumber(sensor.distance)} 格`;
+    } else {
+        elements.sensorDistance.textContent = '--';
+    }
+}
+
+function clearPathPreview(updateStatus = true) {
+    state.path = [];
+    state.pathRequestId += 1;
+    if (updateStatus) {
+        elements.pathStatus.textContent = '尚未选择目标点';
+    }
+    drawScene();
+}
+
+function applyRobotState(robot) {
+    if (!isPlainObject(robot)) {
+        return;
+    }
+
+    const previous = state.robot;
+    state.robot = robot;
+    updateRobotPanel(robot);
+
+    const moved = previous
+        && (Number(previous.x) !== Number(robot.x) || Number(previous.y) !== Number(robot.y));
+
+    if (moved) {
+        clearPathPreview();
+        return;
+    }
+
+    drawScene();
+}
+
+async function previewPath(x, y) {
+    if (!state.map) {
+        showToast('地图尚未加载完成，请稍后再试', 'error');
+        return;
+    }
+
+    const requestId = state.pathRequestId + 1;
+    state.pathRequestId = requestId;
+    elements.pathStatus.textContent = `正在规划到 (${x}, ${y}) 的路径…`;
+
+    try {
+        const result = await apiRequest(API.path(x, y));
+        if (requestId !== state.pathRequestId) {
+            return;
+        }
+
+        const data = result.data;
+        if (!isPlainObject(data) || data.reachable !== true) {
+            state.path = [];
+            const message = `目标 (${x}, ${y}) 不可达`;
+            elements.pathStatus.textContent = message;
+            showToast(message, 'error');
+            drawScene();
+            return;
+        }
+
+        const path = Array.isArray(data.path)
+            ? data.path
+                .filter(isValidPoint)
+                .map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
+            : [];
+
+        if (path.length === 0) {
+            state.path = [];
+            const message = `目标 (${x}, ${y}) 不可达`;
+            elements.pathStatus.textContent = message;
+            showToast(message, 'error');
+            drawScene();
+            return;
+        }
+
+        state.path = path;
+        const steps = Math.max(path.length - 1, 0);
+        const message = steps === 0
+            ? `目标 (${x}, ${y}) 已在当前位置`
+            : `路径可达，共 ${steps} 步`;
+
+        elements.pathStatus.textContent = `目标 (${x}, ${y})：${message}`;
+        showToast(message, 'success');
+        drawScene();
+    } catch (error) {
+        if (requestId !== state.pathRequestId) {
+            return;
+        }
+
+        state.path = [];
+        const message = getErrorMessage(error);
+        elements.pathStatus.textContent = message;
+        showToast(message, 'error');
+        if (error instanceof ApiError && error.code === 0) {
+            setConnectionStatus('offline');
+        }
+        drawScene();
+    }
+}
+
+async function sendCommand(payload, successMessage) {
+    if (!state.map) {
+        showToast('地图尚未加载完成，请稍后再试', 'error');
+        return;
+    }
+    if (state.controlsDisabled) {
+        return;
+    }
+
+    // 指令执行期间让轮询请求失效，避免旧状态覆盖刚返回的新状态
+    state.commandVersion += 1;
+    setControlsDisabled(true);
+
+    try {
+        const result = await apiRequest(API.command, { method: 'POST', body: payload });
+        const data = result.data;
+
+        if (isPlainObject(data) && isPlainObject(data.robot)) {
+            applyRobotState(data.robot);
+        }
+
+        if (!isPlainObject(data) || data.success !== true) {
+            clearPathPreview();
+            showToast(result.message || '操作未成功', 'error');
+            return;
+        }
+
+        setConnectionStatus('online');
+        clearPathPreview();
+
+        const backendMessage = typeof result.message === 'string' ? result.message : '';
+        const message = backendMessage && backendMessage.trim().toLowerCase() !== 'ok'
+            ? backendMessage
+            : successMessage;
+        showToast(message, 'success');
+    } catch (error) {
+        if (error instanceof ApiError && isPlainObject(error.data) && isPlainObject(error.data.robot)) {
+            applyRobotState(error.data.robot);
+        }
+        if (error instanceof ApiError && error.code === 0) {
+            setConnectionStatus('offline');
+        }
+        clearPathPreview();
+        showToast(getErrorMessage(error), 'error');
+    } finally {
+        setControlsDisabled(false);
+    }
+}
+
+function handleMove(direction) {
+    const directionLabel = DIRECTION_LABELS[direction];
+    if (!directionLabel) {
+        return;
+    }
+
+    const steps = Number(elements.stepsInput.value.trim());
+    if (!Number.isInteger(steps) || steps < 1 || steps > 20) {
+        showToast('步数必须是 1-20 的整数', 'error');
+        elements.stepsInput.focus();
+        elements.stepsInput.select();
+        return;
+    }
+
+    sendCommand(
+        { command: 'move', direction, steps },
+        `已向${directionLabel}移动 ${steps} 格`
+    );
+}
+
+function handleStartPatrol() {
+    sendCommand({ command: 'start_patrol' }, '已开始自动巡检');
+}
+
+function handleStopPatrol() {
+    sendCommand({ command: 'stop' }, '已停止巡检');
+}
+
+function handleResetRobot() {
+    sendCommand({ command: 'reset' }, '机器人已复位');
+}
+
+function handleCanvasClick(event) {
+    if (!state.map) {
+        showToast('地图尚未加载完成，请稍后再试', 'error');
+        return;
+    }
+
+    const rect = elements.canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) {
+        return;
+    }
+
+    // 使用画布实际像素与显示尺寸的比例换算，避免 CSS 缩放造成坐标偏移
+    const scaleX = elements.canvas.width / rect.width;
+    const scaleY = elements.canvas.height / rect.height;
+    const pixelX = (event.clientX - rect.left) * scaleX;
+    const pixelY = (event.clientY - rect.top) * scaleY;
+    const gridX = Math.floor(pixelX / CELL);
+    const gridY = Math.floor(pixelY / CELL);
+
+    if (gridX < 0 || gridY < 0 || gridX >= state.map.width || gridY >= state.map.height) {
+        return;
+    }
+
+    previewPath(gridX, gridY);
+}
+
+function handleClearPath() {
+    clearPathPreview();
+    showToast('路径预览已清除', 'success');
+}
+
+async function pollRobot() {
+    if (state.pollInFlight) {
+        return;
+    }
+
+    state.pollInFlight = true;
+    const versionAtStart = state.commandVersion;
+
+    try {
+        const result = await apiRequest(API.robot);
+        if (versionAtStart !== state.commandVersion) {
+            return;
+        }
+        applyRobotState(result.data);
+        if (state.connection !== 'online') {
+            setConnectionStatus('online');
+        }
+    } catch (error) {
+        if (versionAtStart !== state.commandVersion) {
+            return;
+        }
+        const wasOffline = state.connection === 'offline';
+        setConnectionStatus('offline');
+        if (!wasOffline) {
+            showToast(getErrorMessage(error), 'error');
+        }
+    } finally {
+        state.pollInFlight = false;
+    }
+}
+
+function startPolling() {
+    stopPolling();
+    state.pollTimer = window.setInterval(pollRobot, POLL_INTERVAL);
+}
+
+function stopPolling() {
+    if (state.pollTimer !== null) {
+        window.clearInterval(state.pollTimer);
+        state.pollTimer = null;
+    }
+}
+
+async function init() {
+    stopPolling();
+    window.clearTimeout(state.toastTimer);
+    elements.toast.classList.remove('show');
+    elements.toast.textContent = '';
+    state.map = null;
+    state.robot = null;
+    state.path = [];
+    state.pathRequestId += 1;
+    state.commandVersion += 1;
+    elements.pathStatus.textContent = '尚未选择目标点';
+    elements.mapMeta.textContent = '正在读取地图信息…';
+    setControlsDisabled(true);
+    setConnectionStatus('loading');
+    showMapOverlay('正在加载地图…', false);
+    drawScene();
+
+    // 第一步：获取地图
+    try {
+        const result = await apiRequest(API.map);
+        const map = normalizeMap(result.data);
+        state.map = map;
+        initializeCanvas(map);
+        hideMapOverlay();
+        setConnectionStatus('online');
+        drawScene();
+    } catch (error) {
+        const message = getErrorMessage(error);
+        elements.mapMeta.textContent = '地图加载失败';
+        setConnectionStatus('offline');
+        showMapOverlay(message, true);
+        showToast(message, 'error');
+        return;
+    }
+
+    setControlsDisabled(false);
+
+    // 第二步：获取机器人状态
+    try {
+        const result = await apiRequest(API.robot);
+        applyRobotState(result.data);
+        setConnectionStatus('online');
+    } catch (error) {
+        setConnectionStatus('offline');
+        showToast(getErrorMessage(error), 'error');
+    }
+
+    // 第三步：启动状态轮询
+    startPolling();
+}
+
+function bindEvents() {
+    elements.directionButtons.forEach((button) => {
+        button.addEventListener('click', () => {
+            handleMove(button.dataset.direction);
+        });
+    });
+
+    elements.startPatrolButton.addEventListener('click', handleStartPatrol);
+    elements.stopPatrolButton.addEventListener('click', handleStopPatrol);
+    elements.resetRobotButton.addEventListener('click', handleResetRobot);
+    elements.canvas.addEventListener('click', handleCanvasClick);
+    elements.clearPathButton.addEventListener('click', handleClearPath);
+    elements.retryButton.addEventListener('click', () => {
+        init();
+    });
+
+    // 淡出结束后再清空提示文字，避免下一条提示被旧定时器误清空
+    elements.toast.addEventListener('transitionend', (event) => {
+        if (event.propertyName === 'opacity' && !elements.toast.classList.contains('show')) {
+            elements.toast.textContent = '';
+        }
+    });
+}
+
+bindEvents();
+init();

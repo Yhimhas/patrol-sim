@@ -1,67 +1,84 @@
 from flask import Flask, request, jsonify, send_from_directory
-import subprocess
 import os
 
 app = Flask(__name__)
 
-# 机器人全局状态
+# 前端文件夹路径
+FRONTEND_FOLDER = os.path.join("..", "frontend")
+
+# 机器人初始状态
 robot = {
-    "x": 50,
-    "y": 50,
-    "step": 20   # 每次移动像素步长
+    "x": 1,
+    "y": 1,
+    "dir": "up",   # up down left right
+    "battery": 100,
+    "status": "idle"
 }
 
-# 前端网页放在上层 frontend 文件夹
-FRONTEND_FOLDER = os.path.join(os.path.dirname(__file__), "../frontend")
+# 20列 × 12行 网格，0=空地，1=障碍物
+MAP_W = 20
+MAP_H = 12
+grid = []
+for y in range(MAP_H):
+    row = [0] * MAP_W
+    # 随便放几个障碍物，你后面可以改
+    if y == 3:
+        row[5] = 1
+        row[6] = 1
+    if y == 7:
+        row[10] = 1
+        row[11] = 1
+    grid.append(row)
 
-# 返回网页首页
+
+# 主页：返回前端html
 @app.route('/')
 def index():
     return send_from_directory(FRONTEND_FOLDER, "index.html")
 
-# 手动控制接口，网页点上下左右会访问这个
-@app.route("/api/move", methods=["POST"])
-def api_move():
-    data = request.get_json()
-    cmd = data["cmd"]
-    step = robot["step"]
-    if cmd == "up":
-        robot["y"] -= step
-    elif cmd == "down":
-        robot["y"] += step
-    elif cmd == "left":
-        robot["x"] -= step
-    elif cmd == "right":
-        robot["x"] += step
-
-    # 简单边界限制，不让跑出画布 500*400
-    robot["x"] = max(0, min(robot["x"], 480))
-    robot["y"] = max(0, min(robot["y"], 380))
-
+# 地图接口
+@app.route('/api/map')
+def get_map():
     return jsonify({
-        "x": robot["x"],
-        "y": robot["y"]
+        "width": MAP_W,
+        "height": MAP_H,
+        "grid": grid
     })
 
-# 自动巡检接口：调用你的C语言Agent程序 c_agent.exe
-@app.route("/api/agent_step", methods=["POST"])
-def api_agent_step():
+# 机器人状态接口
+@app.route('/api/robot')
+def get_robot():
+    return jsonify(robot)
+
+# 手动控制接口
+@app.route('/api/control', methods=["POST"])
+def control():
     data = request.get_json()
-    robot["x"] = data["x"]
-    robot["y"] = data["y"]
+    cmd = data.get("cmd")
+    dx, dy = 0, 0
+    if cmd == "up":
+        dy = -1
+        robot["dir"] = "up"
+    elif cmd == "down":
+        dy = 1
+        robot["dir"] = "down"
+    elif cmd == "left":
+        dx = -1
+        robot["dir"] = "left"
+    elif cmd == "right":
+        dx = 1
+        robot["dir"] = "right"
 
-    exe_path = os.path.join(os.path.dirname(__file__), "../.agents/c_agent.exe")
-    # 调用C程序，传入当前x y
-    ret = subprocess.run(
-        [exe_path, str(robot["x"]), str(robot["y"])],
-        capture_output=True,
-        text=True
-    )
-    out = ret.stdout.strip()
-    nx, ny = out.split()
-    robot["x"] = int(nx)
-    robot["y"] = int(ny)
-    return jsonify({"x": robot["x"], "y": robot["y"]})
+    nx = robot["x"] + dx
+    ny = robot["y"] + dy
+    # 边界判断 + 障碍物判断
+    if 0 <= nx < MAP_W and 0 <= ny < MAP_H and grid[ny][nx] == 0:
+        robot["x"] = nx
+        robot["y"] = ny
+        robot["battery"] = max(0, robot["battery"] - 1)
 
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000)
+    return jsonify(robot)
+
+
+if __name__ == '__main__':
+    app.run(host="0.0.0.0", port=8000, debug=True)
