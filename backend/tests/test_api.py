@@ -1,0 +1,235 @@
+"""API 接口测试：统一响应、错误码、路径、巡检与复位。"""
+
+import json
+import time
+
+import pytest
+
+import app as backend
+from simulation import Simulation
+
+
+def wait_until(predicate, timeout=5.0, interval=0.01):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
+@pytest.fixture()
+def client():
+    backend.sim.stop()
+    backend.sim = Simulation(step_interval=0.005)
+    backend.app.config.update(TESTING=True)
+    with backend.app.test_client() as test_client:
+        yield test_client
+    backend.sim.stop()
+
+
+def post_command(client, payload):
+    return client.post("/api/robot/command", json=payload)
+
+
+def test_health(client):
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "code": 0,
+        "message": "ok",
+        "data": {"status": "ok"},
+    }
+
+
+def test_map_contract(client):
+    body = client.get("/api/map").get_json()
+    assert body["code"] == 0
+    assert body["message"] == "ok"
+
+    data = body["data"]
+    assert set(data) == {"width", "height", "obstacles", "patrol_points", "robot_start"}
+    assert (data["width"], data["height"]) == (20, 12)
+    assert len(data["obstacles"]) == 14
+    assert data["patrol_points"] == [[2, 2], [17, 2], [17, 10], [2, 10]]
+    assert data["robot_start"] == [1, 1]
+
+
+def test_robot_contract(client):
+    body = client.get("/api/robot").get_json()
+    assert body["code"] == 0
+
+    robot = body["data"]
+    assert set(robot) == {
+        "x",
+        "y",
+        "heading",
+        "state",
+        "battery",
+        "reason",
+        "patrol_progress",
+        "sensor",
+    }
+    assert robot["heading"] == "N"
+    assert robot["state"] == "idle"
+    assert robot["patrol_progress"] == {"reached": 0, "total": 4}
+    assert robot["sensor"] == {"front": "boundary", "distance": 2}
+
+
+def test_move_success(client):
+    response = post_command(
+        client, {"command": "move", "direction": "right", "steps": 2}
+    )
+    assert response.status_code == 200
+
+    body = response.get_json()
+    assert body["code"] == 0
+    assert body["message"] == "ok"
+    assert body["data"]["success"] is True
+    robot = body["data"]["robot"]
+    assert (robot["x"], robot["y"]) == (3, 1)
+    assert robot["heading"] == "E"
+    assert robot["battery"] == 98
+
+
+def test_move_blocked_returns_4003(client):
+    response = post_command(
+        client, {"command": "move", "direction": "up", "steps": 2}
+    )
+    assert response.status_code == 400
+
+    body = response.get_json()
+    assert body["code"] == 4003
+    assert "边界" in body["message"]
+    assert body["data"]["success"] is False
+    assert (body["data"]["robot"]["x"], body["data"]["robot"]["y"]) == (1, 0)
+    assert body["data"]["robot"]["state"] == "blocked"
+
+
+def test_move_rejects_invalid_direction(client):
+    response = post_command(
+        client, {"command": "move", "direction": "diagonal", "steps": 1}
+    )
+    assert response.status_code == 400
+    assert response.get_json()["code"] == 4001
+
+
+@pytest.mark.parametrize("steps", [0, 21, 1.5, True, "2"])
+def test_move_rejects_invalid_steps(client, steps):
+    response = post_command(
+        client, {"command": "move", "direction": "right", "steps": steps}
+    )
+    assert response.status_code == 400
+    assert response.get_json()["code"] == 4002
+
+
+def test_command_rejects_unknown_or_invalid_payload(client):
+    response = post_command(client, {"command": "fly"})
+    assert response.status_code == 400
+    assert response.get_json()["code"] == 4000
+
+    response = client.post(
+        "/api/robot/command", data="not json", content_type="text/plain"
+    )
+    assert response.status_code == 400
+    assert response.get_json()["code"] == 4000
+
+
+def test_path_reachable(client):
+    body = client.get("/api/robot/path?x=17&y=10").get_json()
+    assert body["code"] == 0
+    assert body["data"]["reachable"] is True
+
+    path = body["data"]["path"]
+    assert path[0] == [1, 1]
+    assert path[-1] == [17, 10]
+    for previous, current in zip(path, path[1:]):
+        assert abs(previous[0] - current[0]) + abs(previous[1] - current[1]) == 1
+
+
+def test_path_unreachable(client):
+    body = client.get("/api/robot/path?x=7&y=2").get_json()
+    assert body["code"] == 0
+    assert body["data"] == {"reachable": False, "path": []}
+
+
+def test_path_rejects_non_integer_arguments(client):
+    for query in ("?x=1.5&y=2", "?x=abc&y=2", "?y=2", "?x=1"):
+        response = client.get(f"/api/robot/path{query}")
+        assert response.status_code == 400
+        assert response.get_json()["code"] == 4005
+
+
+def test_start_and_stop_patrol(client):
+    response = post_command(client, {"command": "start_patrol"})
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["code"] == 0
+    assert body["data"]["success"] is True
+    assert body["data"]["robot"]["state"] == "patrolling"
+
+    response = post_command(client, {"command": "stop"})
+    assert response.status_code == 200
+    assert response.get_json()["data"]["robot"]["state"] == "idle"
+
+
+def test_patrol_completes(client):
+    assert post_command(client, {"command": "start_patrol"}).status_code == 200
+
+    def finished():
+        robot = client.get("/api/robot").get_json()["data"]
+        return robot["state"] == "done"
+
+    assert wait_until(finished, timeout=5.0)
+    robot = client.get("/api/robot").get_json()["data"]
+    assert robot["patrol_progress"] == {"reached": 4, "total": 4}
+    assert (robot["x"], robot["y"]) == (2, 10)
+
+
+def test_patrol_unreachable_returns_4004(client, tmp_path):
+    config = {
+        "width": 6,
+        "height": 4,
+        "obstacles": [[2, 1], [2, 3], [1, 2], [3, 2]],
+        "patrol_points": [[1, 1], [2, 2]],
+        "robot_start": [0, 0],
+    }
+    map_path = tmp_path / "map.json"
+    map_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+
+    backend.sim.stop()
+    backend.sim = Simulation(map_path, step_interval=0.005)
+
+    response = post_command(client, {"command": "start_patrol"})
+    assert response.status_code == 400
+
+    body = response.get_json()
+    assert body["code"] == 4004
+    assert "巡检点 2" in body["message"]
+    assert body["data"]["success"] is False
+    assert body["data"]["robot"]["state"] == "blocked"
+
+
+def test_reset(client):
+    assert post_command(
+        client, {"command": "move", "direction": "right", "steps": 3}
+    ).status_code == 200
+
+    response = post_command(client, {"command": "reset"})
+    assert response.status_code == 200
+
+    robot = response.get_json()["data"]["robot"]
+    assert (robot["x"], robot["y"]) == (1, 1)
+    assert robot["battery"] == 100
+    assert robot["state"] == "idle"
+    assert robot["patrol_progress"] == {"reached": 0, "total": 4}
+
+
+def test_frontend_files_are_served(client):
+    page = client.get("/")
+    assert page.status_code == 200
+    assert b"<canvas" in page.data
+
+    script = client.get("/app.js")
+    assert script.status_code == 200
+    assert b"drawObstacles" in script.data

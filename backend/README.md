@@ -1,31 +1,128 @@
 # 后端说明
 
-请将 `XXX` 替换为实际内容。无需执行的步骤填写「不适用」。填写后请从仓库根目录按步骤跑一遍，确认其他人也能启动服务并调用接口。
+后端使用 Flask 提供 HTTP API，仿真逻辑集中在 `simulation.py`，地图配置放在 `map.json`。服务同时托管 `frontend/` 下的静态页面，因此启动后直接访问后端地址即可打开页面。
 
 ## 功能与环境
 
-- 已实现的接口和仿真功能（如地图读取、机器人移动、状态查询）为 `XXX`。
-- 后端使用 `XXX` 开发，仿真逻辑使用 `XXX` 实现。
-- 本地运行需要安装 `XXX`，所需版本为 `XXX`。
+- 已实现：地图读取、机器人状态查询、手动移动、A* 路径规划、虚拟前方传感器、自动巡检、停止与复位、统一错误码。
+- 技术栈：Python 3.10+、Flask 3.x、单进程内存态仿真；测试使用 pytest。
+- 不依赖数据库、Redis、ORM 或其他运行时服务。
+
+## 目录结构
+
+| 文件 | 职责 |
+| --- | --- |
+| `app.py` | 路由注册、参数校验、统一响应封装，不写业务规则 |
+| `simulation.py` | `Simulation` 类：地图、机器人状态、移动、A*、传感器、巡检线程 |
+| `map.json` | 地图尺寸、障碍物、巡检点、机器人起点 |
+| `tests/` | pytest 用例，覆盖仿真核心与 API |
+| `requirements.txt` | Flask 与 pytest 依赖 |
 
 ## 本地启动流程
 
-1. **进入目录。** 从仓库根目录进入 `backend/`。如果某条命令需要在其他目录执行，请注明相对路径。
-2. **安装依赖。** 执行 `XXX`。
-3. **准备配置和初始数据。** 配置文件或环境变量位于 `XXX`，需要设置的项目和示例值为 `XXX`。如需加载地图、初始化数据或启动其他服务，请填写步骤 `XXX`。
-4. **启动后端。** 执行 `XXX`，服务访问地址为 `XXX`。启动成功时可以看到 `XXX`。
-5. **验证接口。** 按下方示例发出请求，核对状态码和响应内容。联调页面时，按[前端说明](../frontend/README.md)启动前端。
+1. 从仓库根目录进入后端目录：
+
+   ```bash
+   cd backend
+   ```
+
+2. 安装依赖：
+
+   ```bash
+   python -m pip install -r requirements.txt
+   ```
+
+3. 启动服务：
+
+   ```bash
+   python app.py
+   ```
+
+   默认监听 `0.0.0.0:8000`，页面入口为 `http://127.0.0.1:8000/`，健康检查为 `http://127.0.0.1:8000/api/health`。
+
+4. 可选环境变量：
+
+   | 变量 | 默认值 | 说明 |
+   | --- | --- | --- |
+   | `PORT` | `8000` | 服务端口 |
+   | `FLASK_DEBUG` | `0` | 设为 `1` 时开启调试模式 |
+   | `SIM_STEP_INTERVAL` | `0.4` | 巡检线程每推进一格的秒数 |
+
+## 地图与仿真约定
+
+- 地图坐标原点在左上角，`x` 向右增大、`y` 向下增大，一格为 1 单位。
+- 机器人初始位置为 `robot_start`，初始朝向 `N`，初始电量 100。
+- 障碍物以 `[x, y]` 列表保存在 `map.json`，A* 使用 4 邻域和曼哈顿启发式。
+- 传感器沿当前朝向最多扫描 5 格：遇到地图外返回 `boundary`，遇到障碍返回 `obstacle`，5 格内无阻挡返回 `clear` 且 `distance` 为 `null`。
+- 手动移动每成功一格电量减 1；巡检每推进一格同样减 1。
+- 巡检按 `patrol_points` 顺序逐段规划并拼接路径；任一段不可达时整体不启动，状态置为 `blocked`。
 
 ## 接口验证示例
 
-选一个已实现的接口，例如地图读取或机器人状态查询，补全以下内容。
+所有接口返回 `{"code":0,"message":"ok","data":...}`；业务失败返回 HTTP 400，`code` 为 4000–4005。
 
-- 接口用途为 `XXX`。
-- 请求方法和路径为 `XXX`。
-- 可直接执行的请求命令为 `XXX`。
-- 预期 HTTP 状态码为 `XXX`，预期响应内容为 `XXX`。
+```bash
+# 健康检查
+curl http://127.0.0.1:8000/api/health
+
+# 地图
+curl http://127.0.0.1:8000/api/map
+
+# 机器人状态
+curl http://127.0.0.1:8000/api/robot
+
+# 手动移动：向右 2 格
+curl -X POST http://127.0.0.1:8000/api/robot/command \
+  -H "Content-Type: application/json" \
+  -d '{"command":"move","direction":"right","steps":2}'
+
+# 路径规划：到 (17, 10)
+curl "http://127.0.0.1:8000/api/robot/path?x=17&y=10"
+
+# 开始巡检 / 停止 / 复位
+curl -X POST http://127.0.0.1:8000/api/robot/command \
+  -H "Content-Type: application/json" -d '{"command":"start_patrol"}'
+curl -X POST http://127.0.0.1:8000/api/robot/command \
+  -H "Content-Type: application/json" -d '{"command":"stop"}'
+curl -X POST http://127.0.0.1:8000/api/robot/command \
+  -H "Content-Type: application/json" -d '{"command":"reset"}'
+```
+
+失败示例：
+
+```bash
+# 撞边界：HTTP 400，code 4003
+curl -i -X POST http://127.0.0.1:8000/api/robot/command \
+  -H "Content-Type: application/json" \
+  -d '{"command":"move","direction":"up","steps":20}'
+
+# 参数错误：HTTP 400，code 4005
+curl -i "http://127.0.0.1:8000/api/robot/path?x=1.5&y=2"
+```
+
+## 错误码
+
+| code | 含义 |
+| --- | --- |
+| 4000 | 不支持的指令或请求体不是 JSON 对象 |
+| 4001 | `direction` 非法 |
+| 4002 | `steps` 不是 1–20 的整数 |
+| 4003 | 移动受阻（越界、撞障碍或巡检进行中） |
+| 4004 | 巡检点不可达 |
+| 4005 | `x`、`y` 不是整数 |
 
 ## 构建与检查
 
-- 构建命令为 `XXX`，产物位置为 `XXX`。
-- 测试或检查命令为 `XXX`。
+- 本项目无需构建，直接运行 `python app.py`。
+- 运行测试：
+
+  ```bash
+  python -m pytest tests -q
+  ```
+
+  预期结果为全部用例通过（当前 33 项）。
+- 语法检查：
+
+  ```bash
+  python -m py_compile app.py simulation.py
+  ```

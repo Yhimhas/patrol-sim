@@ -353,8 +353,8 @@ function drawObstacles(context, grid) {
         return;
     }
 
-    context.fillStyle = '#9ca3af';
-    context.strokeStyle = '#6b7280';
+    context.fillStyle = '#334155';
+    context.strokeStyle = '#1e293b';
     context.lineWidth = 1;
 
     grid.forEach((row, y) => {

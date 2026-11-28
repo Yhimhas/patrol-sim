@@ -1,166 +1,139 @@
-from flask import Flask, request, jsonify, send_from_directory
+"""Flask 入口：只负责路由注册、参数校验和统一响应封装。"""
+
+from __future__ import annotations
+
 import os
+import re
+from pathlib import Path
+
+from flask import Flask, jsonify, request, send_from_directory
+
+from simulation import DIRECTION_VECTORS, Simulation
+
+BASE_DIR = Path(__file__).resolve().parent
+FRONTEND_FOLDER = BASE_DIR.parent / "frontend"
 
 app = Flask(__name__)
+sim = Simulation()
 
-# frontend 在 backend 的上一级
-FRONTEND_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend")
+INT_PATTERN = re.compile(r"^[+-]?\d+$")
 
-robot = {
-    "x": 1,
-    "y": 1,
-    "dir": "N",
-    "battery": 100,
-    "status": "idle"
-}
-
-MAP_W = 20
-MAP_H = 12
-grid = []
-for y in range(MAP_H):
-    row = [0]*MAP_W
-    if y == 3:
-        row[5] = 1
-        row[6] = 1
-    if y == 7:
-        row[10] = 1
-        row[11] = 1
-    grid.append(row)
-
-# 方向映射：dx, dy, 机器人朝向
-DIRECTIONS = {
-    "up": (0, -1, "N"),
-    "down": (0, 1, "S"),
-    "left": (-1, 0, "W"),
-    "right": (1, 0, "E"),
-    "N": (0, -1, "N"),
-    "S": (0, 1, "S"),
-    "W": (-1, 0, "W"),
-    "E": (1, 0, "E"),
+COMMAND_MOVE = "move"
+COMMAND_START_PATROL = "start_patrol"
+COMMAND_STOP = "stop"
+COMMAND_RESET = "reset"
+SUPPORTED_COMMANDS = {
+    COMMAND_MOVE,
+    COMMAND_START_PATROL,
+    COMMAND_STOP,
+    COMMAND_RESET,
 }
 
 
-@app.route('/api/map')
+def ok(data):
+    """成功响应：HTTP 200，code 0。"""
+    return jsonify({"code": 0, "message": "ok", "data": data})
+
+
+def fail(code, message, data=None):
+    """业务失败响应：HTTP 400，code 为 4xxx。"""
+    return jsonify({"code": code, "message": message, "data": data}), 400
+
+
+def error_payload(extra=None):
+    """失败时尽量带上最新机器人状态，方便前端立即同步面板。"""
+    data = {"robot": sim.snapshot()}
+    if extra:
+        data.update(extra)
+    return data
+
+
+def parse_int(value):
+    """把查询参数转成整数；非整数返回 None。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not INT_PATTERN.fullmatch(text):
+        return None
+    return int(text)
+
+
+@app.get("/api/health")
+def health():
+    return ok({"status": "ok"})
+
+
+@app.get("/api/map")
 def get_map():
-    return jsonify({
-        "code": 0,
-        "msg": "success",
-        "data": {
-            "width": MAP_W,
-            "height": MAP_H,
-            "grid": grid
-        }
-    })
+    return ok(sim.map_payload())
 
-@app.route('/api/robot')
+
+@app.get("/api/robot")
 def get_robot():
-    return jsonify({
-        "code": 0,
-        "msg": "success",
-        "data": robot
-    })
+    return ok(sim.snapshot())
 
-@app.route('/api/robot/command', methods=["POST"])
-def control():
-    data = request.get_json(silent=True)
-    print(f"收到请求数据: {data}", flush=True)
 
-    if not isinstance(data, dict):
-        return jsonify({
-            "code": -1,
-            "msg": "请求体格式不正确",
-            "data": robot
-        })
-
-    command = data.get("command")
-    direction = data.get("direction")
-
-    # 兼容旧版 { "cmd": "N" } 的写法
-    if command is None and data.get("cmd") in DIRECTIONS:
-        command = "move"
-        direction = data.get("cmd")
-    elif direction is None and data.get("cmd") in DIRECTIONS:
-        direction = data.get("cmd")
-
-    if command != "move":
-        return jsonify({
-            "code": -1,
-            "msg": "未知指令",
-            "data": robot
-        })
-
-    if direction not in DIRECTIONS:
-        return jsonify({
-            "code": -1,
-            "msg": "移动方向无效",
-            "data": robot
-        })
-
-    steps = data.get("steps", 1)
-    if type(steps) is not int or steps < 1 or steps > 20:
-        return jsonify({
-            "code": -1,
-            "msg": "步数必须是 1-20 的整数",
-            "data": robot
-        })
-
-    dx, dy, new_dir = DIRECTIONS[direction]
-    moved = 0
-
-    for _ in range(steps):
-        nx = robot["x"] + dx
-        ny = robot["y"] + dy
-
-        # 边界碰撞：不越界，返回失败
-        if not (0 <= nx < MAP_W and 0 <= ny < MAP_H):
-            if moved > 0:
-                robot["dir"] = new_dir
-            return jsonify({
-                "code": -1,
-                "msg": "已到达地图边界，无法继续移动",
-                "data": robot
-            })
-
-        # 障碍物碰撞：grid 为 1 的格子不能进入
-        if grid[ny][nx] == 1:
-            if moved > 0:
-                robot["dir"] = new_dir
-            return jsonify({
-                "code": -1,
-                "msg": "前方有障碍物，无法继续移动",
-                "data": robot
-            })
-
-        robot["x"] = nx
-        robot["y"] = ny
-        moved += 1
-
-    # 移动成功后更新朝向
-    robot["dir"] = new_dir
-    return jsonify({
-        "code": 0,
-        "msg": "success",
-        "data": robot
-    })
-
-@app.route('/api/robot/path')
+@app.get("/api/robot/path")
 def get_path():
-    return jsonify({
-        "code": 0,
-        "msg": "success",
-        "data": {
-            "path": []
-        }
-    })
+    target_x = parse_int(request.args.get("x"))
+    target_y = parse_int(request.args.get("y"))
+    if target_x is None or target_y is None:
+        return fail(4005, "x、y 必须是整数", error_payload())
 
-# ========== 重点修改这里！直接匹配 app.js / style.css ==========
-@app.route('/')
+    path = sim.plan_path(target_x, target_y)
+    if path is None:
+        return ok({"reachable": False, "path": []})
+    return ok({"reachable": True, "path": path})
+
+
+@app.post("/api/robot/command")
+def robot_command():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return fail(4000, "请求体必须是 JSON 对象", error_payload())
+
+    command = payload.get("command")
+    if command not in SUPPORTED_COMMANDS:
+        return fail(4000, "不支持的指令", error_payload())
+
+    if command == COMMAND_MOVE:
+        direction = payload.get("direction")
+        if direction not in DIRECTION_VECTORS:
+            return fail(4001, "移动方向无效，可选值为 up、down、left、right", error_payload())
+
+        steps = payload.get("steps", 1)
+        if type(steps) is not int or not 1 <= steps <= 20:
+            return fail(4002, "步数必须是 1-20 的整数", error_payload())
+
+        success, message = sim.move(direction, steps)
+        if not success:
+            return fail(4003, message, error_payload({"success": False}))
+        return ok({"success": True, "robot": sim.snapshot()})
+
+    if command == COMMAND_START_PATROL:
+        success, message = sim.start_patrol()
+        if not success:
+            return fail(4004, message, error_payload({"success": False}))
+        return ok({"success": True, "robot": sim.snapshot()})
+
+    if command == COMMAND_STOP:
+        return ok({"success": True, "robot": sim.stop()})
+
+    # COMMAND_RESET
+    return ok({"success": True, "robot": sim.reset()})
+
+
+@app.get("/")
 def index():
     return send_from_directory(FRONTEND_FOLDER, "index.html")
 
-@app.route('/<filename>')
+
+@app.get("/<path:filename>")
 def frontend_file(filename):
     return send_from_directory(FRONTEND_FOLDER, filename)
 
-if __name__ == '__main__':
-    app.run(host="0.0.0.0", port=8000, debug=True)
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8000"))
+    debug = os.environ.get("FLASK_DEBUG", "0") == "1"
+    app.run(host="0.0.0.0", port=port, debug=debug)
