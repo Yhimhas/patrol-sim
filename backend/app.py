@@ -8,7 +8,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
 
-from simulation import DIRECTION_VECTORS, Simulation
+from simulation import DIRECTION_VECTORS, DeliveryError, Simulation
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_FOLDER = BASE_DIR.parent / "frontend"
@@ -20,12 +20,14 @@ INT_PATTERN = re.compile(r"^[+-]?\d+$")
 
 COMMAND_MOVE = "move"
 COMMAND_START_PATROL = "start_patrol"
+COMMAND_DELIVER = "deliver"
 COMMAND_CREATE_ORDER = "create_order"
 COMMAND_STOP = "stop"
 COMMAND_RESET = "reset"
 SUPPORTED_COMMANDS = {
     COMMAND_MOVE,
     COMMAND_START_PATROL,
+    COMMAND_DELIVER,
     COMMAND_CREATE_ORDER,
     COMMAND_STOP,
     COMMAND_RESET,
@@ -118,6 +120,17 @@ def robot_command():
             return fail(4004, message, error_payload({"success": False}))
         return ok({"success": True, "robot": sim.snapshot()})
 
+    if command == COMMAND_DELIVER:
+        x = payload.get("x")
+        y = payload.get("y")
+        try:
+            success, message = sim.start_delivery(x, y)
+        except DeliveryError as error:
+            return fail(error.code, error.message, error_payload({"success": False}))
+        if not success:
+            return fail(4007, message, error_payload({"success": False}))
+        return ok({"success": True, "robot": sim.snapshot()})
+
     if command == COMMAND_CREATE_ORDER:
         if not sim.delivery_points:
             return fail(4006, "当前地图没有可用的收货点", error_payload())
@@ -131,7 +144,10 @@ def robot_command():
                 f"收货点编号必须是 1-{len(sim.delivery_points)} 的整数",
                 error_payload(),
             )
-        success, message = sim.start_delivery(delivery_index)
+        try:
+            success, message = sim.start_delivery_by_index(delivery_index)
+        except DeliveryError as error:
+            return fail(error.code, error.message, error_payload({"success": False}))
         if not success:
             return fail(4007, message, error_payload({"success": False}))
         return ok({"success": True, "robot": sim.snapshot()})

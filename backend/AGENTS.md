@@ -32,7 +32,7 @@
 
 `idle`（待命）→ 手动移动成功 → `idle`；移动受阻 → `blocked`（记录 `reason`）；
 `start_patrol` → `patrolling` → 走完全部巡检点 → `done`；
-`create_order` → `delivering` → 取件并送达 → `delivered`；
+`deliver` → `delivering` → 取件并送达 → `delivered`；
 `stop` → `idle`；`reset` → `idle` 且电量恢复 100。
 
 ### 移动
@@ -60,10 +60,14 @@
 
 ### 快递配送
 
-- 地图固定 1 个 `pickup_point` 和 3 个 `delivery_points`，由 `map.json` 配置。
-- `start_delivery(delivery_index)` 先用 A* 规划「当前位置 → 揽收点」和「揽收点 → 收货点」，两段都可达才启动线程；否则整体不启动。
+- 地图固定 1 个 `pickup_point` 和 3 个 `delivery_points` 作为快捷选项，由 `map.json` 配置；实际下单可使用任意合法坐标。
+- `start_delivery(x, y)` 先校验坐标：必须是整数、满足 `0 <= x < width`、`0 <= y < height` 且不是障碍格，否则抛出 `DeliveryError`。
+- 再用 A* 规划「当前位置 → 揽收点」和「揽收点 → 收货点」，两段都可达才启动线程；否则整体不启动。
+- 电量按完整配送路径步数校验，不足时返回 4010，不创建订单。
 - 到达揽收点后包裹状态置为 `picked`（已取件），到达收货点后置为 `delivered`（已签收），机器人状态置为 `delivered`。
 - 取件点或收货点不可达时返回明确中文原因，订单保留且 `status` 保持 `pending`（待配送）。
+- 重复下单会先停止旧配送线程并替换旧订单，新订单号从 `D0001` 递增。
+- `create_order` + `delivery_index` 作为固定收货点的兼容入口，内部调用 `start_delivery_by_index`。
 - `delivery` 字段包含 `order_id`、`pickup_point`、`delivery_point`、`status`、`progress`；`progress` 为 `{current,total}`，单位是格。
 
 ## 接口约定
@@ -75,8 +79,9 @@
 | 健康检查 | `GET /api/health` | 无 | `{"status":"ok"}` |
 | 获取地图 | `GET /api/map` | 无 | `width`、`height`、`obstacles`、`patrol_points`、`pickup_point`、`delivery_points`、`robot_start` |
 | 获取状态 | `GET /api/robot` | 无 | 机器人完整状态（含 `sensor`、`patrol_progress`、`delivery`） |
-| 控制指令 | `POST /api/robot/command` | JSON：`command` 与 `direction`/`steps`/`delivery_index` | `{"success":bool,"robot":{...}}` |
-| 下单配送 | `POST /api/robot/command` | `{"command":"create_order","delivery_index":1-3}` | `{"success":bool,"robot":{...}}` |
+| 控制指令 | `POST /api/robot/command` | JSON：`command` 与 `direction`/`steps`/`x`/`y`/`delivery_index` | `{"success":bool,"robot":{...}}` |
+| 下单配送 | `POST /api/robot/command` | `{"command":"deliver","x":18,"y":11}` | `{"success":bool,"robot":{...}}` |
+| 兼容下单 | `POST /api/robot/command` | `{"command":"create_order","delivery_index":1-3}` | `{"success":bool,"robot":{...}}` |
 | 路径规划 | `GET /api/robot/path?x=&y=` | 整数 `x`、`y` | `{"reachable":bool,"path":[[x,y],...]}` |
 
 ### 错误码
@@ -91,13 +96,16 @@
 | 4005 | `x`、`y` 不是整数 |
 | 4006 | `delivery_index` 不是有效的收货点编号 |
 | 4007 | 取件点或收货点不可达 |
+| 4008 | 收货点坐标越界 |
+| 4009 | 收货点位于障碍格 |
+| 4010 | 电量不足以完成配送 |
 
 ## 常用命令与验证
 
 ```bash
 cd backend
 pip install -r requirements.txt
-python -m pytest tests -q            # 预期 44 passed
+python -m pytest tests -q            # 预期 68 passed
 python app.py                        # 监听 0.0.0.0:8000
 
 # 接口自检
@@ -109,5 +117,5 @@ curl -X POST http://127.0.0.1:8000/api/robot/command \
   -d '{"command":"move","direction":"right","steps":2}'
 curl -X POST http://127.0.0.1:8000/api/robot/command \
   -H "Content-Type: application/json" \
-  -d '{"command":"create_order","delivery_index":1}'
+  -d '{"command":"deliver","x":18,"y":11}'
 curl "http://127.0.0.1:8000/api/robot/path?x=17&y=10"

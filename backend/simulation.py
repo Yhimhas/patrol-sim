@@ -28,6 +28,21 @@ DELIVERY_PENDING = "pending"
 DELIVERY_PICKED = "picked"
 DELIVERY_DELIVERED = "delivered"
 
+# 收货点校验错误码，与路由层约定保持一致
+DELIVERY_INVALID_COORD = 4005
+DELIVERY_OUT_OF_BOUNDS = 4008
+DELIVERY_OBSTACLE = 4009
+DELIVERY_BATTERY_LOW = 4010
+
+
+class DeliveryError(ValueError):
+    """收货点校验失败，携带可直接返回给前端的错误码与中文原因。"""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
 # 手动移动方向：dx、dy 与对应的机器人朝向
 DIRECTION_VECTORS = {
     "up": (0, -1),
@@ -359,54 +374,85 @@ class Simulation:
     # ------------------------------------------------------------------
     # 快递配送
     # ------------------------------------------------------------------
-    def start_delivery(self, delivery_index):
-        """创建订单，先取件再送达指定收货点。
+    def start_delivery(self, x, y):
+        """按坐标创建订单，先取件再送达指定收货点。
 
-        ``delivery_index`` 为 1 起算的收货点编号。返回 ``(success, message)``；
-        取件点或收货点不可达时订单保持「待配送」，机器人置为 ``blocked``。
+        返回 ``(success, message)``。坐标非整数、越界、落在障碍格或电量不足时
+        抛出 :class:`DeliveryError`，由路由层转成对应错误码；取件点或收货点
+        不可达时订单保持「待配送」，机器人置为 ``blocked``。
         """
+        return self._start_delivery(x, y, "收货点")
+
+    def start_delivery_by_index(self, delivery_index):
+        """兼容固定收货点下拉框：按 1 起算编号下单。"""
         if (
             type(delivery_index) is not int
             or not 1 <= delivery_index <= len(self.delivery_points)
         ):
-            raise ValueError("收货点编号无效")
+            raise DeliveryError(4006, "收货点编号无效")
 
-        # 先停止旧线程，避免巡检和配送同时推进
+        target = self.delivery_points[delivery_index - 1]
+        return self._start_delivery(
+            target[0],
+            target[1],
+            f"收货点 {delivery_index}",
+        )
+
+    def _start_delivery(self, x, y, label):
+        """校验坐标并启动配送线程，``label`` 只用于拼接中文原因。"""
+        if type(x) is not int or type(y) is not int:
+            raise DeliveryError(DELIVERY_INVALID_COORD, "收货点 x、y 必须是整数")
+
+        if not self._in_bounds(x, y):
+            raise DeliveryError(
+                DELIVERY_OUT_OF_BOUNDS,
+                f"收货点 ({x}, {y}) 越界，x 需在 0-{self.width - 1}、"
+                f"y 需在 0-{self.height - 1}",
+            )
+
+        if (x, y) in self.obstacles:
+            raise DeliveryError(
+                DELIVERY_OBSTACLE,
+                f"收货点 ({x}, {y}) 位于障碍格，请重新选择",
+            )
+
+        # 先停止旧线程，避免巡检和配送同时推进；重复下单会替换旧订单
         self.stop()
 
         with self.lock:
             pickup = tuple(self.pickup_point)
-            target = tuple(self.delivery_points[delivery_index - 1])
+            target = (x, y)
             current = (self.x, self.y)
-
-            self._order_seq += 1
-            order_id = f"D{self._order_seq:04d}"
-            self.delivery = {
-                "order_id": order_id,
-                "pickup_point": [pickup[0], pickup[1]],
-                "delivery_point": [target[0], target[1]],
-                "status": DELIVERY_PENDING,
-                "progress": {"current": 0, "total": 0},
-            }
 
             pickup_path = self._plan_locked(current, pickup)
             if pickup_path is None:
+                self._create_order_locked(pickup, target)
                 self.state = "blocked"
                 self.reason = f"揽收点 ({pickup[0]}, {pickup[1]}) 不可达"
                 return False, self.reason
 
             delivery_path = self._plan_locked(pickup, target)
             if delivery_path is None:
+                self._create_order_locked(pickup, target)
                 self.state = "blocked"
-                self.reason = (
-                    f"收货点 {delivery_index} ({target[0]}, {target[1]}) 不可达"
-                )
+                self.reason = f"{label} ({target[0]}, {target[1]}) 不可达"
                 return False, self.reason
 
             # 两段路径拼接，取件点只保留一次
             full_path = pickup_path + delivery_path[1:]
             pickup_index = len(pickup_path) - 1
-            self.delivery["progress"]["total"] = len(full_path) - 1
+            total_steps = len(full_path) - 1
+
+            # 电量按完整配送路径校验，不足时直接拒绝，不创建订单
+            if self.battery < total_steps:
+                raise DeliveryError(
+                    DELIVERY_BATTERY_LOW,
+                    f"电量不足：配送至 ({target[0]}, {target[1]}) 需要 "
+                    f"{total_steps} 格电量，当前电量 {self.battery}",
+                )
+
+            order_id = self._create_order_locked(pickup, target)
+            self.delivery["progress"]["total"] = total_steps
 
             # 机器人已经站在揽收点上时，订单立即进入已取件状态
             if pickup_index == 0:
@@ -424,6 +470,19 @@ class Simulation:
             )
             self._worker_thread.start()
             return True, "ok"
+
+    def _create_order_locked(self, pickup, target):
+        """生成订单号并写入待配送订单，调用方需持有锁。"""
+        self._order_seq += 1
+        order_id = f"D{self._order_seq:04d}"
+        self.delivery = {
+            "order_id": order_id,
+            "pickup_point": [pickup[0], pickup[1]],
+            "delivery_point": [target[0], target[1]],
+            "status": DELIVERY_PENDING,
+            "progress": {"current": 0, "total": 0},
+        }
+        return order_id
 
     def _delivery_worker(self, path, pickup_index, order_id, stop_event):
         """后台线程：先取件再送达，完成后把包裹置为已签收。"""

@@ -292,6 +292,99 @@ def test_create_order_unreachable_returns_4007(client, tmp_path):
     assert robot["delivery"]["progress"] == {"current": 0, "total": 0}
 
 
+def test_deliver_custom_point(client):
+    response = post_command(client, {"command": "deliver", "x": 18, "y": 11})
+    assert response.status_code == 200
+
+    body = response.get_json()
+    assert body["code"] == 0
+    assert body["data"]["success"] is True
+    robot = body["data"]["robot"]
+    assert robot["state"] == "delivering"
+    assert robot["delivery"]["delivery_point"] == [18, 11]
+    assert robot["delivery"]["progress"] == {"current": 0, "total": 27}
+
+    def delivered():
+        return client.get("/api/robot").get_json()["data"]["state"] == "delivered"
+
+    assert wait_until(delivered, timeout=5.0)
+    robot = client.get("/api/robot").get_json()["data"]
+    assert (robot["x"], robot["y"]) == (18, 11)
+    assert robot["delivery"]["status"] == "delivered"
+
+
+@pytest.mark.parametrize(
+    ("x", "y"),
+    [(20, 1), (-1, 1), (1, 12), (1, -1)],
+)
+def test_deliver_rejects_out_of_bounds(client, x, y):
+    response = post_command(client, {"command": "deliver", "x": x, "y": y})
+    assert response.status_code == 400
+
+    body = response.get_json()
+    assert body["code"] == 4008
+    assert "越界" in body["message"]
+    assert body["data"]["success"] is False
+    assert body["data"]["robot"]["delivery"] is None
+
+
+def test_deliver_rejects_obstacle(client):
+    response = post_command(client, {"command": "deliver", "x": 7, "y": 2})
+    assert response.status_code == 400
+
+    body = response.get_json()
+    assert body["code"] == 4009
+    assert "障碍" in body["message"]
+    assert body["data"]["robot"]["delivery"] is None
+
+
+@pytest.mark.parametrize(
+    ("x", "y"),
+    [(1.5, 2), (2, "3"), (True, 2), (None, 2)],
+)
+def test_deliver_rejects_non_integer_coordinate(client, x, y):
+    response = post_command(client, {"command": "deliver", "x": x, "y": y})
+    assert response.status_code == 400
+
+    body = response.get_json()
+    assert body["code"] == 4005
+    assert "整数" in body["message"]
+    assert body["data"]["robot"]["delivery"] is None
+
+
+def test_deliver_rejects_low_battery(client):
+    with backend.sim.lock:
+        backend.sim.battery = 10
+
+    response = post_command(client, {"command": "deliver", "x": 18, "y": 11})
+    assert response.status_code == 400
+
+    body = response.get_json()
+    assert body["code"] == 4010
+    assert "电量不足" in body["message"]
+    assert body["data"]["robot"]["delivery"] is None
+
+
+def test_deliver_replaces_previous_target(client):
+    first = post_command(client, {"command": "deliver", "x": 18, "y": 1})
+    assert first.status_code == 200
+    assert first.get_json()["data"]["robot"]["delivery"]["order_id"] == "D0001"
+
+    second = post_command(client, {"command": "deliver", "x": 2, "y": 11})
+    assert second.status_code == 200
+    robot = second.get_json()["data"]["robot"]
+    assert robot["delivery"]["order_id"] == "D0002"
+    assert robot["delivery"]["delivery_point"] == [2, 11]
+
+    def delivered():
+        return client.get("/api/robot").get_json()["data"]["state"] == "delivered"
+
+    assert wait_until(delivered, timeout=5.0)
+    robot = client.get("/api/robot").get_json()["data"]
+    assert robot["delivery"]["order_id"] == "D0002"
+    assert (robot["x"], robot["y"]) == (2, 11)
+
+
 def test_move_rejected_while_delivering(client):
     assert post_command(
         client, {"command": "create_order", "delivery_index": 3}
