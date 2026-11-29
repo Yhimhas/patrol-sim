@@ -14,7 +14,7 @@
             <div class="title-group">
                 <p class="eyebrow">智能巡检 · 二维仿真</p>
                 <h1>智能巡检机器人二维仿真系统</h1>
-                <p class="subtitle">查看厂区地图，手动控制机器人，或启动自动巡检，并实时观察运行状态与传感器数据。</p>
+                <p class="subtitle">查看厂区地图，手动控制机器人，启动自动巡检或快递配送，并实时观察运行状态、传感器与包裹数据。</p>
             </div>
             <div class="connection" id="connection" data-status="loading" role="status" aria-live="polite">
                 <span class="connection-dot" aria-hidden="true"></span>
@@ -29,7 +29,7 @@
                         <h2 id="map-title">厂区地图</h2>
                         <p class="card-subtitle" id="map-meta">20 × 12 网格 · 单格 32px</p>
                     </div>
-                    <p class="hint">点击任意格子预览路径</p>
+                    <p class="hint">点击任意格子预览路径 · 橙=巡检 青=揽收 蓝=收货</p>
                 </div>
 
                 <div class="map-shell">
@@ -105,6 +105,48 @@
                     </div>
                 </section>
 
+                <section class="card delivery-card" aria-labelledby="delivery-title">
+                    <div class="card-head">
+                        <h2 id="delivery-title">快递配送</h2>
+                        <span class="state-badge delivery-badge" id="delivery-status" data-status="none">暂无订单</span>
+                    </div>
+
+                    <div class="delivery-form">
+                        <label for="delivery-point">收货点</label>
+                        <div class="delivery-controls">
+                            <select id="delivery-point" data-control-button aria-label="选择收货点">
+                                <option value="">正在加载收货点…</option>
+                            </select>
+                            <button type="button" class="btn btn-primary" id="create-order-button" data-control-button>下单配送</button>
+                        </div>
+                    </div>
+
+                    <div class="delivery-grid">
+                        <div class="delivery-item">
+                            <span>订单号</span>
+                            <strong id="delivery-order-id">--</strong>
+                        </div>
+                        <div class="delivery-item">
+                            <span>取件点</span>
+                            <strong id="delivery-pickup">--</strong>
+                        </div>
+                        <div class="delivery-item">
+                            <span>收货点</span>
+                            <strong id="delivery-target">--</strong>
+                        </div>
+                    </div>
+
+                    <div class="meter">
+                        <div class="meter-head">
+                            <span>配送进度</span>
+                            <strong id="delivery-progress">--</strong>
+                        </div>
+                        <div class="meter-track" id="delivery-track" role="progressbar" aria-label="配送进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                            <div class="meter-fill delivery-fill" id="delivery-fill"></div>
+                        </div>
+                    </div>
+                </section>
+
                 <section class="card control-card" aria-labelledby="control-title">
                     <div class="card-head">
                         <h2 id="control-title">控制台</h2>
@@ -146,7 +188,7 @@
         </main>
 
         <footer class="page-footer">
-            <p>操作提示：点击方向键按设定步数移动机器人；巡检过程中可随时点击「停止」；点击地图任意格子可预览路径。</p>
+            <p>操作提示：点击方向键按设定步数移动机器人；巡检或配送过程中可随时点击「停止」；选择收货点后可下单配送；点击地图任意格子可预览路径。</p>
         </footer>
     </div>
 

@@ -30,6 +30,8 @@ const STATE_LABELS = {
     idle: '待命',
     moving: '移动中',
     patrolling: '巡检中',
+    delivering: '配送中',
+    delivered: '配送完成',
     blocked: '受阻',
     done: '巡检完成',
 };
@@ -38,6 +40,8 @@ const STATE_COLORS = {
     idle: '#2563eb',
     moving: '#059669',
     patrolling: '#7c3aed',
+    delivering: '#0891b2',
+    delivered: '#059669',
     blocked: '#dc2626',
     done: '#059669',
 };
@@ -46,6 +50,12 @@ const SENSOR_FRONT_LABELS = {
     clear: '畅通',
     obstacle: '障碍物',
     boundary: '边界',
+};
+
+const DELIVERY_STATUS_LABELS = {
+    pending: '待配送',
+    picked: '已取件',
+    delivered: '已签收',
 };
 
 const HEADING_VECTORS = {
@@ -90,6 +100,15 @@ const elements = {
     robotReason: document.getElementById('robot-reason'),
     sensorFront: document.getElementById('sensor-front'),
     sensorDistance: document.getElementById('sensor-distance'),
+    deliveryPointSelect: document.getElementById('delivery-point'),
+    createOrderButton: document.getElementById('create-order-button'),
+    deliveryStatus: document.getElementById('delivery-status'),
+    deliveryOrderId: document.getElementById('delivery-order-id'),
+    deliveryPickup: document.getElementById('delivery-pickup'),
+    deliveryTarget: document.getElementById('delivery-target'),
+    deliveryProgress: document.getElementById('delivery-progress'),
+    deliveryTrack: document.getElementById('delivery-track'),
+    deliveryFill: document.getElementById('delivery-fill'),
     stepsInput: document.getElementById('steps'),
     directionButtons: Array.from(document.querySelectorAll('[data-direction]')),
     controlButtons: Array.from(document.querySelectorAll('[data-control-button]')),
@@ -158,6 +177,12 @@ function normalizeMap(rawMap) {
     const patrolPoints = Array.isArray(rawMap.patrol_points)
         ? rawMap.patrol_points.filter(isValidPoint).map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
         : [];
+    const pickupPoint = isValidPoint(rawMap.pickup_point)
+        ? [Math.trunc(Number(rawMap.pickup_point[0])), Math.trunc(Number(rawMap.pickup_point[1]))]
+        : null;
+    const deliveryPoints = Array.isArray(rawMap.delivery_points)
+        ? rawMap.delivery_points.filter(isValidPoint).map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
+        : [];
 
     // 后端优先返回 grid：1 表示障碍物，0 表示空地；没有 grid 时兼容旧的 obstacles 列表
     const rawGrid = Array.isArray(rawMap.grid) ? rawMap.grid : null;
@@ -194,6 +219,8 @@ function normalizeMap(rawMap) {
         grid,
         obstacles,
         patrolPoints,
+        pickupPoint,
+        deliveryPoints,
     };
 }
 
@@ -396,6 +423,45 @@ function drawPatrolPoints(context, patrolPoints) {
     });
 }
 
+function drawDeliveryPoints(context, pickupPoint, deliveryPoints) {
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+
+    if (isValidPoint(pickupPoint)) {
+        const centerX = Number(pickupPoint[0]) * CELL + CELL / 2;
+        const centerY = Number(pickupPoint[1]) * CELL + CELL / 2;
+
+        context.beginPath();
+        context.arc(centerX, centerY, CELL / 3, 0, Math.PI * 2);
+        context.fillStyle = '#0d9488';
+        context.fill();
+        context.lineWidth = 2;
+        context.strokeStyle = '#ffffff';
+        context.stroke();
+
+        context.font = `700 ${Math.round(CELL * 0.38)}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+        context.fillStyle = '#ffffff';
+        context.fillText('取', centerX, centerY + 1);
+    }
+
+    deliveryPoints.forEach(([x, y], index) => {
+        const centerX = x * CELL + CELL / 2;
+        const centerY = y * CELL + CELL / 2;
+
+        context.beginPath();
+        context.arc(centerX, centerY, CELL / 3, 0, Math.PI * 2);
+        context.fillStyle = '#0ea5e9';
+        context.fill();
+        context.lineWidth = 2;
+        context.strokeStyle = '#ffffff';
+        context.stroke();
+
+        context.font = `700 ${Math.round(CELL * 0.3)}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+        context.fillStyle = '#ffffff';
+        context.fillText(`收${index + 1}`, centerX, centerY + 1);
+    });
+}
+
 function drawPathPreview(context) {
     if (state.path.length === 0) {
         return;
@@ -507,10 +573,11 @@ function drawScene() {
     const pixelWidth = map.width * CELL;
     const pixelHeight = map.height * CELL;
 
-    // 绘制顺序固定：背景 → 网格线 → 障碍 → 巡检点 → 路径预览 → 机器人
+    // 绘制顺序固定：背景 → 网格线 → 障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人
     drawBackgroundAndGrid(context, pixelWidth, pixelHeight, map.width, map.height);
     drawObstacles(context, map.grid);
     drawPatrolPoints(context, map.patrolPoints);
+    drawDeliveryPoints(context, map.pickupPoint, map.deliveryPoints);
     drawPathPreview(context);
     drawRobot(context, state.robot);
 }
@@ -552,6 +619,54 @@ function getSensor(robot) {
         return { front: 'obstacle', distance: 1 };
     }
     return { front: 'clear', distance: null };
+}
+
+function formatPoint(point) {
+    return isValidPoint(point)
+        ? `(${formatNumber(point[0])}, ${formatNumber(point[1])})`
+        : '--';
+}
+
+function updateDeliveryPanel(delivery) {
+    const data = isPlainObject(delivery) ? delivery : null;
+
+    if (!data) {
+        elements.deliveryStatus.textContent = '暂无订单';
+        elements.deliveryStatus.dataset.status = 'none';
+        elements.deliveryOrderId.textContent = '--';
+        elements.deliveryPickup.textContent = '--';
+        elements.deliveryTarget.textContent = '--';
+        elements.deliveryProgress.textContent = '--';
+        elements.deliveryFill.style.width = '0%';
+        elements.deliveryTrack.setAttribute('aria-valuemax', '0');
+        elements.deliveryTrack.setAttribute('aria-valuenow', '0');
+        return;
+    }
+
+    const status = typeof data.status === 'string' ? data.status : '';
+    elements.deliveryStatus.textContent = DELIVERY_STATUS_LABELS[status] || '未知';
+    elements.deliveryStatus.dataset.status = status || 'unknown';
+    elements.deliveryOrderId.textContent = typeof data.order_id === 'string' && data.order_id
+        ? data.order_id
+        : '--';
+    elements.deliveryPickup.textContent = formatPoint(data.pickup_point);
+    elements.deliveryTarget.textContent = formatPoint(data.delivery_point);
+
+    const progress = isPlainObject(data.progress) ? data.progress : {};
+    const current = Number(progress.current);
+    const total = Number(progress.total);
+    const hasProgress = Number.isFinite(current) && Number.isFinite(total) && total >= 0;
+    const safeCurrent = hasProgress ? Math.max(0, current) : 0;
+    const safeTotal = hasProgress ? Math.max(0, total) : 0;
+
+    elements.deliveryProgress.textContent = hasProgress
+        ? `${formatNumber(safeCurrent)}/${formatNumber(safeTotal)} 步`
+        : '--';
+    elements.deliveryFill.style.width = safeTotal > 0
+        ? `${Math.min(100, Math.max(0, (safeCurrent / safeTotal) * 100))}%`
+        : '0%';
+    elements.deliveryTrack.setAttribute('aria-valuemax', String(safeTotal));
+    elements.deliveryTrack.setAttribute('aria-valuenow', String(safeCurrent));
 }
 
 function updateRobotPanel(robot) {
@@ -612,6 +727,8 @@ function updateRobotPanel(robot) {
     } else {
         elements.sensorDistance.textContent = '--';
     }
+
+    updateDeliveryPanel(robot.delivery);
 }
 
 function clearPathPreview(updateStatus = true) {
@@ -790,8 +907,21 @@ function handleStartPatrol() {
     sendCommand({ command: 'start_patrol' }, '已开始自动巡检');
 }
 
+function handleCreateOrder() {
+    const deliveryIndex = Number(elements.deliveryPointSelect.value);
+    if (!Number.isInteger(deliveryIndex) || deliveryIndex < 1) {
+        showToast('请先选择收货点', 'error');
+        return;
+    }
+
+    sendCommand(
+        { command: 'create_order', delivery_index: deliveryIndex },
+        '已下单：机器人先前往揽收点取件'
+    );
+}
+
 function handleStopPatrol() {
-    sendCommand({ command: 'stop' }, '已停止巡检');
+    sendCommand({ command: 'stop' }, '已停止当前任务');
 }
 
 function handleResetRobot() {
@@ -827,6 +957,27 @@ function handleCanvasClick(event) {
 function handleClearPath() {
     clearPathPreview();
     showToast('路径预览已清除', 'success');
+}
+
+function populateDeliveryOptions(map) {
+    const select = elements.deliveryPointSelect;
+    select.textContent = '';
+
+    const points = Array.isArray(map.deliveryPoints) ? map.deliveryPoints : [];
+    if (points.length === 0) {
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = '暂无收货点';
+        select.appendChild(option);
+        return;
+    }
+
+    points.forEach(([x, y], index) => {
+        const option = document.createElement('option');
+        option.value = String(index + 1);
+        option.textContent = `收货点 ${index + 1} (${formatNumber(x)}, ${formatNumber(y)})`;
+        select.appendChild(option);
+    });
 }
 
 async function pollRobot() {
@@ -895,6 +1046,7 @@ async function init() {
         const map = normalizeMap(result.data);
         state.map = map;
         initializeCanvas(map);
+        populateDeliveryOptions(map);
         hideMapOverlay();
         setConnectionStatus('online');
         drawScene();
@@ -931,6 +1083,7 @@ function bindEvents() {
     });
 
     elements.startPatrolButton.addEventListener('click', handleStartPatrol);
+    elements.createOrderButton.addEventListener('click', handleCreateOrder);
     elements.stopPatrolButton.addEventListener('click', handleStopPatrol);
     elements.resetRobotButton.addEventListener('click', handleResetRobot);
     elements.canvas.addEventListener('click', handleCanvasClick);
