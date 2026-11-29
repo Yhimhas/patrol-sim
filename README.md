@@ -39,7 +39,7 @@
 - 镜像: crpi-2oc50325s31tvrxr.cn-hangzhou.personal.aliyuncs.com/kjh20080402/kjh20080402@sha256:
  dda909f5ab93ae44115ce6bce769bd8fa5e720bc0698f1a111e945f6224d4f106
 - 容器端口: 3000
-- 环境变量名称: 无
+- 环境变量名称: 
 - 验证路径: /
 
 ### 补充材料（按需填写）
