@@ -29,7 +29,7 @@
                         <h2 id="map-title">厂区地图</h2>
                         <p class="card-subtitle" id="map-meta">20 × 12 网格 · 单格 32px</p>
                     </div>
-                    <p class="hint">点击任意格子预览路径 · 橙=巡检 青=揽收 蓝=收货</p>
+                    <p class="hint">点击格子预览路径 · 绿色图钉=已选收货点</p>
                 </div>
 
                 <div class="map-shell">
@@ -112,13 +112,28 @@
                     </div>
 
                     <div class="delivery-form">
-                        <label for="delivery-point">收货点</label>
-                        <div class="delivery-controls">
-                            <select id="delivery-point" data-control-button aria-label="选择收货点">
+                        <div class="delivery-field">
+                            <label for="delivery-point">快捷收货点</label>
+                            <select id="delivery-point" data-control-button aria-label="选择快捷收货点">
                                 <option value="">正在加载收货点…</option>
                             </select>
-                            <button type="button" class="btn btn-primary" id="create-order-button" data-control-button>下单配送</button>
                         </div>
+
+                        <div class="delivery-coord-row">
+                            <div class="delivery-coord">
+                                <label for="delivery-x">收货点 x</label>
+                                <input id="delivery-x" type="number" min="0" step="1" inputmode="numeric" autocomplete="off" placeholder="0" data-control-button>
+                            </div>
+                            <div class="delivery-coord">
+                                <label for="delivery-y">收货点 y</label>
+                                <input id="delivery-y" type="number" min="0" step="1" inputmode="numeric" autocomplete="off" placeholder="0" data-control-button>
+                            </div>
+                            <button type="button" class="btn btn-secondary delivery-pick" id="delivery-pick-button" data-control-button aria-pressed="false">地图选点</button>
+                        </div>
+
+                        <p class="delivery-error" id="delivery-target-error" role="alert" hidden></p>
+
+                        <button type="button" class="btn btn-primary delivery-submit" id="create-order-button" data-control-button>下单配送</button>
                     </div>
 
                     <div class="delivery-grid">
@@ -188,7 +203,7 @@
         </main>
 
         <footer class="page-footer">
-            <p>操作提示：点击方向键按设定步数移动机器人；巡检或配送过程中可随时点击「停止」；选择收货点后可下单配送；点击地图任意格子可预览路径。</p>
+            <p>操作提示：点击方向键按设定步数移动机器人；巡检或配送过程中可随时点击「停止」；收货点可手动输入坐标、选择快捷点或点击「地图选点」后在地图上点选；点击地图其他格子可预览路径。</p>
         </footer>
     </div>
 

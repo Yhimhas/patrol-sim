@@ -10,6 +10,10 @@ const TOAST_DURATION = 4000;
 const REQUEST_TIMEOUT = 8000;
 /** 地图尚未加载时的占位尺寸 */
 const DEFAULT_MAP_SIZE = { width: 20, height: 12 };
+/** 已选收货点图钉颜色，与橙色巡检点、蓝色机器人区分 */
+const DELIVERY_PIN_COLOR = '#10b981';
+/** 收货点坐标只接受十进制整数 */
+const INTEGER_PATTERN = /^[+-]?\d+$/;
 
 /** 所有接口均使用相对路径，避免写死域名和端口 */
 const API = {
@@ -101,6 +105,10 @@ const elements = {
     sensorFront: document.getElementById('sensor-front'),
     sensorDistance: document.getElementById('sensor-distance'),
     deliveryPointSelect: document.getElementById('delivery-point'),
+    deliveryXInput: document.getElementById('delivery-x'),
+    deliveryYInput: document.getElementById('delivery-y'),
+    deliveryPickButton: document.getElementById('delivery-pick-button'),
+    deliveryTargetError: document.getElementById('delivery-target-error'),
     createOrderButton: document.getElementById('create-order-button'),
     deliveryStatus: document.getElementById('delivery-status'),
     deliveryOrderId: document.getElementById('delivery-order-id'),
@@ -129,6 +137,8 @@ const state = {
     controlsDisabled: false,
     connection: 'loading',
     toastTimer: null,
+    deliveryTarget: null,
+    deliveryPickMode: false,
 };
 
 /** 统一的接口异常类型，便于在页面中区分业务错误和网络错误 */
@@ -462,6 +472,83 @@ function drawDeliveryPoints(context, pickupPoint, deliveryPoints) {
     });
 }
 
+function drawDeliveryTarget(context) {
+    if (!state.deliveryTarget) {
+        return;
+    }
+
+    const { x, y } = state.deliveryTarget;
+    const centerX = x * CELL + CELL / 2;
+    const centerY = y * CELL + CELL / 2;
+    const radius = CELL * 0.26;
+    const headY = centerY - CELL * 0.12;
+    const tipY = centerY + CELL * 0.34;
+
+    context.save();
+
+    // 图钉阴影
+    context.beginPath();
+    context.ellipse(centerX, tipY + 1, CELL * 0.2, CELL * 0.08, 0, 0, Math.PI * 2);
+    context.fillStyle = 'rgba(15, 23, 42, .18)';
+    context.fill();
+
+    // 图钉尖角
+    context.beginPath();
+    context.moveTo(centerX, tipY);
+    context.lineTo(centerX - radius * 0.78, headY + radius * 0.55);
+    context.lineTo(centerX + radius * 0.78, headY + radius * 0.55);
+    context.closePath();
+    context.fillStyle = DELIVERY_PIN_COLOR;
+    context.fill();
+    context.lineWidth = 2;
+    context.strokeStyle = '#ffffff';
+    context.stroke();
+
+    // 图钉圆头
+    context.beginPath();
+    context.arc(centerX, headY, radius, 0, Math.PI * 2);
+    context.fillStyle = DELIVERY_PIN_COLOR;
+    context.fill();
+    context.stroke();
+
+    // 圆头中心白点
+    context.beginPath();
+    context.arc(centerX, headY, radius * 0.36, 0, Math.PI * 2);
+    context.fillStyle = '#ffffff';
+    context.fill();
+
+    // 坐标文字标签：上方放不下时改放到图钉下方
+    const label = `(${x}, ${y})`;
+    context.font = `700 ${Math.round(CELL * 0.34)}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+
+    const boxWidth = context.measureText(label).width + 10;
+    const boxHeight = Math.round(CELL * 0.52);
+    const boxX = Math.min(
+        Math.max(centerX - boxWidth / 2, 3),
+        context.canvas.width - boxWidth - 3,
+    );
+    let boxY = headY - radius - boxHeight - 4;
+    if (boxY < 3) {
+        boxY = Math.min(context.canvas.height - boxHeight - 3, tipY + 4);
+    }
+
+    context.beginPath();
+    if (typeof context.roundRect === 'function') {
+        context.roundRect(boxX, boxY, boxWidth, boxHeight, 5);
+    } else {
+        context.rect(boxX, boxY, boxWidth, boxHeight);
+    }
+    context.fillStyle = DELIVERY_PIN_COLOR;
+    context.fill();
+
+    context.fillStyle = '#ffffff';
+    context.fillText(label, boxX + boxWidth / 2, boxY + boxHeight / 2 + 0.5);
+
+    context.restore();
+}
+
 function drawPathPreview(context) {
     if (state.path.length === 0) {
         return;
@@ -573,13 +660,14 @@ function drawScene() {
     const pixelWidth = map.width * CELL;
     const pixelHeight = map.height * CELL;
 
-    // 绘制顺序固定：背景 → 网格线 → 障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人
+    // 绘制顺序固定：背景 → 网格线 → 障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人 → 收货点图钉
     drawBackgroundAndGrid(context, pixelWidth, pixelHeight, map.width, map.height);
     drawObstacles(context, map.grid);
     drawPatrolPoints(context, map.patrolPoints);
     drawDeliveryPoints(context, map.pickupPoint, map.deliveryPoints);
     drawPathPreview(context);
     drawRobot(context, state.robot);
+    drawDeliveryTarget(context);
 }
 
 function normalizeRobot(rawRobot) {
@@ -907,16 +995,174 @@ function handleStartPatrol() {
     sendCommand({ command: 'start_patrol' }, '已开始自动巡检');
 }
 
-function handleCreateOrder() {
-    const deliveryIndex = Number(elements.deliveryPointSelect.value);
-    if (!Number.isInteger(deliveryIndex) || deliveryIndex < 1) {
-        showToast('请先选择收货点', 'error');
+function parseCoordinateInput(input) {
+    const text = input.value.trim();
+    if (text === '') {
+        return null;
+    }
+    if (!INTEGER_PATTERN.test(text)) {
+        return NaN;
+    }
+    return Number(text);
+}
+
+function validateDeliveryTarget(x, y) {
+    if (!state.map) {
+        return { ok: false, message: '地图尚未加载完成，请稍后再试' };
+    }
+    if (!Number.isInteger(x) || !Number.isInteger(y)) {
+        return { ok: false, message: '收货点 x、y 必须是整数' };
+    }
+    if (x < 0 || y < 0 || x >= state.map.width || y >= state.map.height) {
+        return {
+            ok: false,
+            message: `收货点 (${x}, ${y}) 越界：x 需在 0-${state.map.width - 1}，y 需在 0-${state.map.height - 1}`,
+        };
+    }
+    if (state.map.grid[y][x] === 1) {
+        return { ok: false, message: `收货点 (${x}, ${y}) 位于障碍格，请重新选择` };
+    }
+    return { ok: true, message: '' };
+}
+
+function setDeliveryError(message) {
+    const text = typeof message === 'string' ? message.trim() : '';
+    elements.deliveryTargetError.textContent = text;
+    elements.deliveryTargetError.hidden = text === '';
+}
+
+function syncDeliverySelect() {
+    if (!state.map || !state.deliveryTarget) {
+        elements.deliveryPointSelect.value = '';
         return;
     }
 
+    const index = state.map.deliveryPoints.findIndex(
+        ([x, y]) => x === state.deliveryTarget.x && y === state.deliveryTarget.y
+    );
+    elements.deliveryPointSelect.value = index >= 0 ? String(index + 1) : '';
+}
+
+function applyDeliveryTarget(x, y, options = {}) {
+    const updateInputs = options.updateInputs !== false;
+    const result = validateDeliveryTarget(x, y);
+
+    if (!result.ok) {
+        state.deliveryTarget = null;
+        syncDeliverySelect();
+        setDeliveryError(result.message);
+        drawScene();
+        return false;
+    }
+
+    state.deliveryTarget = { x, y };
+    if (updateInputs) {
+        elements.deliveryXInput.value = String(x);
+        elements.deliveryYInput.value = String(y);
+    }
+    syncDeliverySelect();
+    setDeliveryError('');
+    drawScene();
+    return true;
+}
+
+function clearDeliveryTarget(options = {}) {
+    state.deliveryTarget = null;
+    if (options.keepInputs !== true) {
+        elements.deliveryXInput.value = '';
+        elements.deliveryYInput.value = '';
+    }
+    syncDeliverySelect();
+    setDeliveryError('');
+    drawScene();
+}
+
+function handleDeliveryCoordinateInput() {
+    const x = parseCoordinateInput(elements.deliveryXInput);
+    const y = parseCoordinateInput(elements.deliveryYInput);
+
+    if (x === null || y === null) {
+        state.deliveryTarget = null;
+        syncDeliverySelect();
+        setDeliveryError('');
+        drawScene();
+        return;
+    }
+
+    applyDeliveryTarget(x, y, { updateInputs: false });
+}
+
+function handleDeliverySelectChange() {
+    const value = elements.deliveryPointSelect.value;
+    if (value === '') {
+        clearDeliveryTarget();
+        return;
+    }
+
+    const index = Number(value);
+    const point = state.map && state.map.deliveryPoints[index - 1];
+    if (!point) {
+        return;
+    }
+    applyDeliveryTarget(point[0], point[1]);
+}
+
+function setDeliveryPickMode(active) {
+    state.deliveryPickMode = Boolean(active);
+    elements.deliveryPickButton.classList.toggle('is-active', state.deliveryPickMode);
+    elements.deliveryPickButton.setAttribute('aria-pressed', String(state.deliveryPickMode));
+    elements.deliveryPickButton.textContent = state.deliveryPickMode ? '选点中…' : '地图选点';
+    elements.canvas.classList.toggle('picking', state.deliveryPickMode);
+
+    if (state.deliveryPickMode) {
+        elements.pathStatus.textContent = '请在地图上点击一个可通行格子作为收货点';
+    }
+}
+
+function handleDeliveryPickToggle() {
+    const active = !state.deliveryPickMode;
+    setDeliveryPickMode(active);
+    if (active) {
+        showToast('请点击地图上的可通行格子选择收货点', 'info');
+    }
+}
+
+function handleCreateOrder() {
+    if (!state.map) {
+        showToast('地图尚未加载完成，请稍后再试', 'error');
+        return;
+    }
+
+    const x = parseCoordinateInput(elements.deliveryXInput);
+    const y = parseCoordinateInput(elements.deliveryYInput);
+
+    if (x === null || y === null) {
+        const message = '请输入收货点 x、y 坐标';
+        setDeliveryError(message);
+        showToast(message, 'error');
+        (x === null ? elements.deliveryXInput : elements.deliveryYInput).focus();
+        return;
+    }
+
+    const result = validateDeliveryTarget(x, y);
+    if (!result.ok) {
+        state.deliveryTarget = null;
+        syncDeliverySelect();
+        setDeliveryError(result.message);
+        drawScene();
+        showToast(result.message, 'error');
+        if (x < 0 || x >= state.map.width) {
+            elements.deliveryXInput.focus();
+        } else {
+            elements.deliveryYInput.focus();
+        }
+        return;
+    }
+
+    applyDeliveryTarget(x, y);
     sendCommand(
-        { command: 'create_order', delivery_index: deliveryIndex },
-        '已下单：机器人先前往揽收点取件'
+        { command: 'deliver', x, y },
+        `已下单：配送至 (${x}, ${y})`
     );
 }
 
@@ -951,6 +1197,22 @@ function handleCanvasClick(event) {
         return;
     }
 
+    // 选点模式下点击地图直接设置收货点，避免与路径预览冲突
+    if (state.deliveryPickMode) {
+        const result = validateDeliveryTarget(gridX, gridY);
+        if (!result.ok) {
+            setDeliveryError(result.message);
+            showToast(result.message, 'error');
+            return;
+        }
+
+        applyDeliveryTarget(gridX, gridY);
+        setDeliveryPickMode(false);
+        elements.pathStatus.textContent = `已选择收货点 (${gridX}, ${gridY})`;
+        showToast(`已选择收货点 (${gridX}, ${gridY})`, 'success');
+        return;
+    }
+
     previewPath(gridX, gridY);
 }
 
@@ -963,12 +1225,14 @@ function populateDeliveryOptions(map) {
     const select = elements.deliveryPointSelect;
     select.textContent = '';
 
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = '快捷选择收货点…';
+    select.appendChild(placeholder);
+
     const points = Array.isArray(map.deliveryPoints) ? map.deliveryPoints : [];
     if (points.length === 0) {
-        const option = document.createElement('option');
-        option.value = '';
-        option.textContent = '暂无收货点';
-        select.appendChild(option);
+        placeholder.textContent = '暂无收货点';
         return;
     }
 
@@ -1031,8 +1295,14 @@ async function init() {
     state.map = null;
     state.robot = null;
     state.path = [];
+    state.deliveryTarget = null;
+    state.deliveryPickMode = false;
     state.pathRequestId += 1;
     state.commandVersion += 1;
+    elements.deliveryXInput.value = '';
+    elements.deliveryYInput.value = '';
+    setDeliveryError('');
+    setDeliveryPickMode(false);
     elements.pathStatus.textContent = '尚未选择目标点';
     elements.mapMeta.textContent = '正在读取地图信息…';
     setControlsDisabled(true);
@@ -1083,6 +1353,10 @@ function bindEvents() {
     });
 
     elements.startPatrolButton.addEventListener('click', handleStartPatrol);
+    elements.deliveryPointSelect.addEventListener('change', handleDeliverySelectChange);
+    elements.deliveryXInput.addEventListener('input', handleDeliveryCoordinateInput);
+    elements.deliveryYInput.addEventListener('input', handleDeliveryCoordinateInput);
+    elements.deliveryPickButton.addEventListener('click', handleDeliveryPickToggle);
     elements.createOrderButton.addEventListener('click', handleCreateOrder);
     elements.stopPatrolButton.addEventListener('click', handleStopPatrol);
     elements.resetRobotButton.addEventListener('click', handleResetRobot);

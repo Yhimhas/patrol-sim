@@ -31,12 +31,13 @@
 
 - 网格：20 列 × 12 行，单格 `CELL = 32` px，画布尺寸为 `width * CELL` × `height * CELL`。
 - 坐标：原点在左上角，`x` 向右增大、`y` 向下增大，一格为 1 单位；像素换算为 `x * CELL`、`y * CELL`。
-- 绘制顺序固定为：背景 → 网格线 → 障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人。后画的覆盖先画的。
+- 绘制顺序固定为：背景 → 网格线 → 障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人 → 已选收货点图钉。后画的覆盖先画的。
 - 障碍：深色方块（`#334155`），内缩 3px 绘制，与可通行区域明显区分。
 - 巡检点：橙色（`#f59e0b`）圆圈，半径 `CELL / 3`，圆心写 1、2、3… 序号，`textAlign = "center"`、`textBaseline = "middle"`。
 - 揽收点：青色（`#0d9488`）圆圈，圆心写「取」；收货点：蓝色（`#0ea5e9`）圆圈，圆心写「收1」「收2」「收3」。
 - 机器人：圆点 + 一条朝向短线。状态色固定映射：`idle` 蓝 `#2563eb`、`moving` 绿 `#059669`、`patrolling` 紫 `#7c3aed`、`delivering` 青 `#0891b2`、`delivered` 绿 `#059669`、`blocked` 红 `#dc2626`、`done` 绿 `#059669`。
 - 路径预览：蓝色（`rgba(37,99,235,.55)`）虚线，`setLineDash([5,4])`，画完必须复位 `setLineDash([])`。
+- 已选收货点：绿色（`#10b981`）图钉，带 `(x, y)` 坐标文字标签，**最后绘制**，与巡检点或机器人重叠时仍可辨认；轮询刷新和机器人移动时保留，重新选择时替换。
 - 点击地图换算格子时，要用 `canvas.getBoundingClientRect()` 与 `canvas.width / rect.width` 缩放，避免 CSS 缩放导致坐标偏移。
 
 ## 接口调用约定
@@ -50,12 +51,21 @@
 | 获取状态 | `GET /api/robot` | `x`、`y`、`heading`、`state`、`battery`、`reason`、`patrol_progress`、`sensor`、`delivery` |
 | 手动控制 | `POST /api/robot/command` | `{"command":"move","direction":"up|down|left|right","steps":1-20}` |
 | 巡检控制 | `POST /api/robot/command` | `{"command":"start_patrol"}` / `{"command":"stop"}` / `{"command":"reset"}` |
-| 快递配送 | `POST /api/robot/command` | `{"command":"create_order","delivery_index":1-3}` |
+| 快递配送 | `POST /api/robot/command` | `{"command":"deliver","x":18,"y":11}` |
+| 兼容下单 | `POST /api/robot/command` | `{"command":"create_order","delivery_index":1-3}` |
 | 路径规划 | `GET /api/robot/path?x=&y=` | `reachable`、`path` |
 
 - 轮询间隔固定 400ms，只轮询 `GET /api/robot`。
 - 指令请求的 `Content-Type` 必须为 `application/json`。
 - 接口失败时若 `data.robot` 存在，要同步刷新面板，不能只弹提示。
+
+## 收货点选择
+
+- 收货点支持三种输入：快捷下拉框、手动输入 `x`/`y`、点击「地图选点」后点地图格子。
+- 前端校验：必须是整数，且 `0 <= x < width`、`0 <= y < height`，目标格不能是障碍；非法时阻止提交并显示具体原因。
+- 合法坐标立即更新 `state.deliveryTarget` 并重绘绿色图钉；输入非法时清除旧图钉，避免误导。
+- 地图选点模式只改变点击行为，不新增接口；点击换算必须复用 `getBoundingClientRect()` 缩放逻辑。
+- 下单使用 `{"command":"deliver","x":x,"y":y}`；前端校验只是体验，后端仍会二次校验越界、障碍和电量。
 
 ## 显示文案映射
 
@@ -75,9 +85,11 @@
 3. 连续向上移动会提示「已到达地图边界」，机器人停在边界，不越界。
 4. 点击远处可通行格子出现蓝色虚线路径并提示步数；点击障碍格提示「不可达」。
 5. 点「开始巡检」机器人按 1→2→3→4 顺序走完，进度到 4/4，状态变「巡检完成」。
-6. 在「快递配送」面板选择收货点并点「下单配送」，包裹状态先变「已取件」再变「已签收」，配送进度走完。
-7. 点「复位」机器人回到 (1,1)，电量恢复 100，订单清空。
-8. 开发者工具 Network 面板无 404、无未捕获异常；源码中 `grep -rn "localhost" frontend/` 无命中。
+6. 在「快递配送」面板选择快捷收货点，或在 `x`/`y` 输入合法坐标，地图立即出现绿色图钉和坐标文字；输入越界或障碍坐标时阻止下单并显示具体原因。
+7. 点「地图选点」后点击地图可通行格子，`x`/`y` 和绿色图钉同步更新；再次选择时旧图钉被替换。
+8. 点「下单配送」后包裹状态先变「已取件」再变「已签收」，配送进度走完，绿色图钉在轮询刷新和机器人移动过程中保持不变。
+9. 点「复位」机器人回到 (1,1)，电量恢复 100，订单清空。
+10. 开发者工具 Network 面板无 404、无未捕获异常；源码中 `grep -rn "localhost" frontend/` 无命中。
 
 ## 提交约定
 
