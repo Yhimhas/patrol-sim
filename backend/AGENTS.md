@@ -13,7 +13,7 @@
 ## 目录与职责
 
 - `backend/app.py`：Flask 入口。只做路由注册、参数校验、响应封装，业务规则一律下沉到仿真模块。
-- `backend/simulation.py`：仿真核心。`Simulation` 类持有地图与机器人状态，实现移动、A* 寻路、虚拟传感、自动巡检。
+- `backend/simulation.py`：仿真核心。`Simulation` 类持有地图与机器人状态，实现移动、A* 寻路、虚拟传感、自动巡检和快递配送。
 - `backend/map.json`：地图配置。改地图必须同步 `backend/tests/test_simulation.py` 的可达性断言。
 - `backend/tests/`：pytest 测试；`conftest.py` 负责把 `backend/` 加入导入路径。
 - `backend/requirements.txt`：`flask`、`pytest`，不引入其他运行时依赖。
@@ -31,13 +31,15 @@
 ### 状态机
 
 `idle`（待命）→ 手动移动成功 → `idle`；移动受阻 → `blocked`（记录 `reason`）；
-`start_patrol` → `patrolling` → 走完全部巡检点 → `done`；`stop` → `idle`；`reset` → `idle` 且电量恢复 100。
+`start_patrol` → `patrolling` → 走完全部巡检点 → `done`；
+`create_order` → `delivering` → 取件并送达 → `delivered`；
+`stop` → `idle`；`reset` → `idle` 且电量恢复 100。
 
 ### 移动
 
 - `move(direction, steps)`：先按方向更新 `heading`，再逐格尝试，每成功一格电量减 1。
 - 任一步失败立即停止，机器人停在**最后一个合法格**，`state` 置 `blocked`，`reason` 写明「已到达地图边界」或「前方存在障碍物」。
-- `patrolling` 期间拒绝手动移动，返回 `False` 与「自动巡检进行中，请先停止」。
+- `patrolling` 或 `delivering` 期间拒绝手动移动，分别返回「自动巡检进行中，请先停止」或「快递配送进行中，请先停止」。
 - 合法范围：`0 <= x < width`、`0 <= y < height`，且目标格不在 `obstacles` 中。
 
 ### 路径规划
@@ -56,6 +58,14 @@
 - 后台 `daemon` 线程按 `STEP_INTERVAL`（0.4 秒/格）推进，每格更新 `heading`、位置、电量；走完置 `done`。
 - 线程通过 `threading.Event` 停止，`stop()` 与 `reset()` 都必须 set 该事件，避免线程泄漏。
 
+### 快递配送
+
+- 地图固定 1 个 `pickup_point` 和 3 个 `delivery_points`，由 `map.json` 配置。
+- `start_delivery(delivery_index)` 先用 A* 规划「当前位置 → 揽收点」和「揽收点 → 收货点」，两段都可达才启动线程；否则整体不启动。
+- 到达揽收点后包裹状态置为 `picked`（已取件），到达收货点后置为 `delivered`（已签收），机器人状态置为 `delivered`。
+- 取件点或收货点不可达时返回明确中文原因，订单保留且 `status` 保持 `pending`（待配送）。
+- `delivery` 字段包含 `order_id`、`pickup_point`、`delivery_point`、`status`、`progress`；`progress` 为 `{current,total}`，单位是格。
+
 ## 接口约定
 
 统一响应体：`{"code": 0, "message": "ok", "data": ...}`；失败时 HTTP 400，`code` 为 `4xxx`，`data` 尽量带上最新 `robot` 状态。
@@ -63,9 +73,10 @@
 | 用途 | 方法与路径 | 请求要点 | 成功响应 `data` |
 | --- | --- | --- | --- |
 | 健康检查 | `GET /api/health` | 无 | `{"status":"ok"}` |
-| 获取地图 | `GET /api/map` | 无 | `width`、`height`、`obstacles`、`patrol_points`、`robot_start` |
-| 获取状态 | `GET /api/robot` | 无 | 机器人完整状态（含 `sensor`、`patrol_progress`） |
-| 控制指令 | `POST /api/robot/command` | JSON：`command` 与 `direction`/`steps` | `{"success":bool,"robot":{...}}` |
+| 获取地图 | `GET /api/map` | 无 | `width`、`height`、`obstacles`、`patrol_points`、`pickup_point`、`delivery_points`、`robot_start` |
+| 获取状态 | `GET /api/robot` | 无 | 机器人完整状态（含 `sensor`、`patrol_progress`、`delivery`） |
+| 控制指令 | `POST /api/robot/command` | JSON：`command` 与 `direction`/`steps`/`delivery_index` | `{"success":bool,"robot":{...}}` |
+| 下单配送 | `POST /api/robot/command` | `{"command":"create_order","delivery_index":1-3}` | `{"success":bool,"robot":{...}}` |
 | 路径规划 | `GET /api/robot/path?x=&y=` | 整数 `x`、`y` | `{"reachable":bool,"path":[[x,y],...]}` |
 
 ### 错误码
@@ -78,13 +89,15 @@
 | 4003 | 移动受阻（越界或撞障碍） |
 | 4004 | 巡检点不可达 |
 | 4005 | `x`、`y` 不是整数 |
+| 4006 | `delivery_index` 不是有效的收货点编号 |
+| 4007 | 取件点或收货点不可达 |
 
 ## 常用命令与验证
 
 ```bash
 cd backend
 pip install -r requirements.txt
-python -m pytest tests -q            # 预期 11 passed
+python -m pytest tests -q            # 预期 44 passed
 python app.py                        # 监听 0.0.0.0:8000
 
 # 接口自检
@@ -94,4 +107,7 @@ curl http://127.0.0.1:8000/api/robot
 curl -X POST http://127.0.0.1:8000/api/robot/command \
   -H "Content-Type: application/json" \
   -d '{"command":"move","direction":"right","steps":2}'
+curl -X POST http://127.0.0.1:8000/api/robot/command \
+  -H "Content-Type: application/json" \
+  -d '{"command":"create_order","delivery_index":1}'
 curl "http://127.0.0.1:8000/api/robot/path?x=17&y=10"

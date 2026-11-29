@@ -1,7 +1,8 @@
 """智能巡检机器人二维仿真核心。
 
-本模块集中管理地图、机器人状态、A* 路径规划、虚拟传感器和自动巡检线程。
-路由层只负责参数校验与响应封装，所有状态修改都在 ``self.lock`` 内完成。
+本模块集中管理地图、机器人状态、A* 路径规划、虚拟传感器、自动巡检和
+快递配送线程。路由层只负责参数校验与响应封装，所有状态修改都在
+``self.lock`` 内完成。
 """
 
 from __future__ import annotations
@@ -15,12 +16,17 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_MAP_PATH = BASE_DIR / "map.json"
 
-# 巡检线程每推进一格的间隔（秒），可通过环境变量覆盖，便于测试缩短等待时间
+# 巡检/配送线程每推进一格的间隔（秒），可通过环境变量覆盖，便于测试缩短等待时间
 STEP_INTERVAL = 0.4
 # 传感器最大探测距离（格）；超过该距离仍未遇到阻挡则视为畅通
 SENSOR_RANGE = 5
 # 初始电量
 FULL_BATTERY = 100
+
+# 配送包裹状态
+DELIVERY_PENDING = "pending"
+DELIVERY_PICKED = "picked"
+DELIVERY_DELIVERED = "delivered"
 
 # 手动移动方向：dx、dy 与对应的机器人朝向
 DIRECTION_VECTORS = {
@@ -47,7 +53,7 @@ class Simulation:
 
     机器人状态字段与接口约定保持一致：
     ``x``、``y``、``heading``、``state``、``battery``、``reason``、
-    ``patrol_progress``、``sensor``。
+    ``patrol_progress``、``sensor``、``delivery``。
     """
 
     def __init__(self, map_path=None, step_interval=None):
@@ -67,13 +73,21 @@ class Simulation:
         start = config.get("robot_start", [1, 1])
         self.robot_start = (int(start[0]), int(start[1]))
 
+        pickup = config.get("pickup_point", start)
+        self.pickup_point = (int(pickup[0]), int(pickup[1]))
+        self.delivery_points = [
+            [int(point[0]), int(point[1])]
+            for point in config.get("delivery_points", [])
+        ]
+
         if step_interval is None:
             step_interval = os.environ.get("SIM_STEP_INTERVAL", STEP_INTERVAL)
         self.step_interval = float(step_interval)
 
         self.lock = threading.RLock()
         self._stop_event = threading.Event()
-        self._patrol_thread = None
+        self._worker_thread = None
+        self._order_seq = 0
         self._reset_state()
 
     # ------------------------------------------------------------------
@@ -87,6 +101,7 @@ class Simulation:
         self.battery = FULL_BATTERY
         self.reason = ""
         self.reached = 0
+        self.delivery = None
 
     def map_payload(self):
         """返回地图配置副本，避免路由层拿到内部可变对象。"""
@@ -95,6 +110,8 @@ class Simulation:
             "height": self.height,
             "obstacles": [list(point) for point in sorted(self.obstacles)],
             "patrol_points": [list(point) for point in self.patrol_points],
+            "pickup_point": list(self.pickup_point),
+            "delivery_points": [list(point) for point in self.delivery_points],
             "robot_start": list(self.robot_start),
         }
 
@@ -113,7 +130,23 @@ class Simulation:
                     "total": len(self.patrol_points),
                 },
                 "sensor": self._sensor_locked(),
+                "delivery": self._delivery_locked(),
             }
+
+    def _delivery_locked(self):
+        """返回当前订单副本；没有订单时返回 ``None``。"""
+        if self.delivery is None:
+            return None
+        return {
+            "order_id": self.delivery["order_id"],
+            "pickup_point": list(self.delivery["pickup_point"]),
+            "delivery_point": list(self.delivery["delivery_point"]),
+            "status": self.delivery["status"],
+            "progress": {
+                "current": self.delivery["progress"]["current"],
+                "total": self.delivery["progress"]["total"],
+            },
+        }
 
     def _sensor_locked(self):
         """沿当前朝向逐格扫描，返回最近的阻挡类型与格数。"""
@@ -142,6 +175,8 @@ class Simulation:
         with self.lock:
             if self.state == "patrolling":
                 return False, "自动巡检进行中，请先停止"
+            if self.state == "delivering":
+                return False, "快递配送进行中，请先停止"
 
             dx, dy = DIRECTION_VECTORS[direction]
             # 先更新朝向，再尝试移动
@@ -271,13 +306,13 @@ class Simulation:
             self.reason = ""
             stop_event = threading.Event()
             self._stop_event = stop_event
-            self._patrol_thread = threading.Thread(
+            self._worker_thread = threading.Thread(
                 target=self._patrol_worker,
                 args=(full_path, stop_event),
                 name="patrol-worker",
                 daemon=True,
             )
-            self._patrol_thread.start()
+            self._worker_thread.start()
             return True, "ok"
 
     def _patrol_worker(self, path, stop_event):
@@ -318,16 +353,129 @@ class Simulation:
         finally:
             # 线程退出后清理引用，避免 stop() 误判为仍在运行
             with self.lock:
-                if self._patrol_thread is threading.current_thread():
-                    self._patrol_thread = None
+                if self._worker_thread is threading.current_thread():
+                    self._worker_thread = None
+
+    # ------------------------------------------------------------------
+    # 快递配送
+    # ------------------------------------------------------------------
+    def start_delivery(self, delivery_index):
+        """创建订单，先取件再送达指定收货点。
+
+        ``delivery_index`` 为 1 起算的收货点编号。返回 ``(success, message)``；
+        取件点或收货点不可达时订单保持「待配送」，机器人置为 ``blocked``。
+        """
+        if (
+            type(delivery_index) is not int
+            or not 1 <= delivery_index <= len(self.delivery_points)
+        ):
+            raise ValueError("收货点编号无效")
+
+        # 先停止旧线程，避免巡检和配送同时推进
+        self.stop()
+
+        with self.lock:
+            pickup = tuple(self.pickup_point)
+            target = tuple(self.delivery_points[delivery_index - 1])
+            current = (self.x, self.y)
+
+            self._order_seq += 1
+            order_id = f"D{self._order_seq:04d}"
+            self.delivery = {
+                "order_id": order_id,
+                "pickup_point": [pickup[0], pickup[1]],
+                "delivery_point": [target[0], target[1]],
+                "status": DELIVERY_PENDING,
+                "progress": {"current": 0, "total": 0},
+            }
+
+            pickup_path = self._plan_locked(current, pickup)
+            if pickup_path is None:
+                self.state = "blocked"
+                self.reason = f"揽收点 ({pickup[0]}, {pickup[1]}) 不可达"
+                return False, self.reason
+
+            delivery_path = self._plan_locked(pickup, target)
+            if delivery_path is None:
+                self.state = "blocked"
+                self.reason = (
+                    f"收货点 {delivery_index} ({target[0]}, {target[1]}) 不可达"
+                )
+                return False, self.reason
+
+            # 两段路径拼接，取件点只保留一次
+            full_path = pickup_path + delivery_path[1:]
+            pickup_index = len(pickup_path) - 1
+            self.delivery["progress"]["total"] = len(full_path) - 1
+
+            # 机器人已经站在揽收点上时，订单立即进入已取件状态
+            if pickup_index == 0:
+                self.delivery["status"] = DELIVERY_PICKED
+
+            self.state = "delivering"
+            self.reason = ""
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            self._worker_thread = threading.Thread(
+                target=self._delivery_worker,
+                args=(full_path, pickup_index, order_id, stop_event),
+                name="delivery-worker",
+                daemon=True,
+            )
+            self._worker_thread.start()
+            return True, "ok"
+
+    def _delivery_worker(self, path, pickup_index, order_id, stop_event):
+        """后台线程：先取件再送达，完成后把包裹置为已签收。"""
+        try:
+            for index in range(len(path)):
+                if index > 0 and stop_event.wait(self.step_interval):
+                    return
+
+                with self.lock:
+                    if stop_event.is_set():
+                        return
+                    if self.delivery is None or self.delivery["order_id"] != order_id:
+                        return
+
+                    if index > 0:
+                        previous = path[index - 1]
+                        current = path[index]
+                        dx = current[0] - previous[0]
+                        dy = current[1] - previous[1]
+                        self.heading = VECTOR_HEADINGS.get((dx, dy), self.heading)
+                        self.x, self.y = current
+                        self.battery = max(0, self.battery - 1)
+
+                    if (
+                        index == pickup_index
+                        and self.delivery["status"] == DELIVERY_PENDING
+                    ):
+                        self.delivery["status"] = DELIVERY_PICKED
+
+                    self.delivery["progress"]["current"] = index
+
+            with self.lock:
+                if stop_event.is_set():
+                    return
+                if self.delivery is None or self.delivery["order_id"] != order_id:
+                    return
+                self.delivery["status"] = DELIVERY_DELIVERED
+                self.delivery["progress"]["current"] = self.delivery["progress"]["total"]
+                self.state = "delivered"
+                self.reason = ""
+        finally:
+            with self.lock:
+                if self._worker_thread is threading.current_thread():
+                    self._worker_thread = None
 
     def stop(self):
-        """立即停止巡检线程，恢复手动控制。"""
+        """立即停止巡检或配送线程，恢复手动控制。"""
         with self.lock:
             self._stop_event.set()
-            thread = self._patrol_thread
-            self._patrol_thread = None
-            if self.state in ("patrolling", "blocked"):
+            thread = self._worker_thread
+            self._worker_thread = None
+            if self.state in ("patrolling", "delivering", "blocked"):
                 self.state = "idle"
                 self.reason = ""
 

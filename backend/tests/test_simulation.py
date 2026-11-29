@@ -40,6 +40,7 @@ def test_initial_state(sim):
     assert robot["reason"] == ""
     assert robot["patrol_progress"] == {"reached": 0, "total": 4}
     assert robot["sensor"] == {"front": "boundary", "distance": 2}
+    assert robot["delivery"] is None
 
 
 def test_move_success_updates_heading_and_battery(sim):
@@ -196,3 +197,108 @@ def test_reset_restores_start_and_battery(sim):
     assert robot["battery"] == 100
     assert robot["reason"] == ""
     assert robot["patrol_progress"] == {"reached": 0, "total": 4}
+
+
+def test_delivery_picks_up_then_delivers():
+    sim = Simulation(step_interval=0.02)
+    try:
+        success, message = sim.start_delivery(1)
+        assert success is True
+        assert message == "ok"
+
+        robot = sim.snapshot()
+        assert robot["state"] == "delivering"
+        assert robot["delivery"] == {
+            "order_id": "D0001",
+            "pickup_point": [2, 1],
+            "delivery_point": [18, 1],
+            "status": "pending",
+            "progress": {"current": 0, "total": 17},
+        }
+
+        assert wait_until(
+            lambda: sim.snapshot()["delivery"]["status"] == "picked", timeout=5.0
+        )
+        picked = sim.snapshot()
+        assert (picked["x"], picked["y"]) == (2, 1)
+        assert picked["state"] == "delivering"
+        assert picked["delivery"]["progress"]["current"] == 1
+
+        assert wait_until(lambda: sim.snapshot()["state"] == "delivered", timeout=5.0)
+        robot = sim.snapshot()
+        assert (robot["x"], robot["y"]) == (18, 1)
+        assert robot["delivery"]["status"] == "delivered"
+        assert robot["delivery"]["progress"] == {"current": 17, "total": 17}
+    finally:
+        sim.stop()
+
+
+def test_delivery_unreachable_keeps_package_pending(tmp_path):
+    config = {
+        "width": 6,
+        "height": 4,
+        "obstacles": [[4, 3], [5, 2]],
+        "patrol_points": [[1, 1]],
+        "pickup_point": [1, 0],
+        "delivery_points": [[5, 3], [2, 2], [3, 3]],
+        "robot_start": [0, 0],
+    }
+    sim = Simulation(write_map(tmp_path, config), step_interval=0.001)
+    try:
+        success, message = sim.start_delivery(1)
+        assert success is False
+        assert "收货点 1" in message
+        assert "不可达" in message
+
+        robot = sim.snapshot()
+        assert robot["state"] == "blocked"
+        assert robot["reason"] == message
+        assert (robot["x"], robot["y"]) == (0, 0)
+        assert robot["delivery"]["status"] == "pending"
+        assert robot["delivery"]["progress"] == {"current": 0, "total": 0}
+    finally:
+        sim.stop()
+
+
+def test_delivery_unreachable_pickup_keeps_package_pending(tmp_path):
+    config = {
+        "width": 5,
+        "height": 3,
+        "obstacles": [[1, 1], [3, 1], [2, 0], [2, 2]],
+        "patrol_points": [[0, 0]],
+        "pickup_point": [2, 1],
+        "delivery_points": [[4, 0], [4, 2], [0, 2]],
+        "robot_start": [0, 0],
+    }
+    sim = Simulation(write_map(tmp_path, config), step_interval=0.001)
+    try:
+        success, message = sim.start_delivery(1)
+        assert success is False
+        assert "揽收点" in message
+        assert "不可达" in message
+
+        robot = sim.snapshot()
+        assert robot["state"] == "blocked"
+        assert robot["delivery"]["status"] == "pending"
+        assert robot["delivery"]["progress"] == {"current": 0, "total": 0}
+    finally:
+        sim.stop()
+
+
+def test_move_is_rejected_while_delivering():
+    sim = Simulation(step_interval=0.05)
+    try:
+        assert sim.start_delivery(1)[0] is True
+        success, message = sim.move("right", 1)
+        assert success is False
+        assert "快递配送进行中" in message
+    finally:
+        sim.stop()
+
+
+def test_reset_clears_delivery(sim):
+    assert sim.start_delivery(1)[0] is True
+    robot = sim.reset()
+    assert robot["delivery"] is None
+    assert robot["state"] == "idle"
+    assert robot["reason"] == ""

@@ -4,7 +4,7 @@
 
 ## 功能与环境
 
-- 已实现：地图读取、机器人状态查询、手动移动、A* 路径规划、虚拟前方传感器、自动巡检、停止与复位、统一错误码。
+- 已实现：地图读取、机器人状态查询、手动移动、A* 路径规划、虚拟前方传感器、自动巡检、快递配送、停止与复位、统一错误码。
 - 技术栈：Python 3.10+、Flask 3.x、单进程内存态仿真；测试使用 pytest。
 - 不依赖数据库、Redis、ORM 或其他运行时服务。
 
@@ -13,8 +13,8 @@
 | 文件 | 职责 |
 | --- | --- |
 | `app.py` | 路由注册、参数校验、统一响应封装，不写业务规则 |
-| `simulation.py` | `Simulation` 类：地图、机器人状态、移动、A*、传感器、巡检线程 |
-| `map.json` | 地图尺寸、障碍物、巡检点、机器人起点 |
+| `simulation.py` | `Simulation` 类：地图、机器人状态、移动、A*、传感器、巡检/配送线程 |
+| `map.json` | 地图尺寸、障碍物、巡检点、揽收点、收货点、机器人起点 |
 | `tests/` | pytest 用例，覆盖仿真核心与 API |
 | `requirements.txt` | Flask 与 pytest 依赖 |
 
@@ -46,7 +46,7 @@
    | --- | --- | --- |
    | `PORT` | `8000` | 服务端口 |
    | `FLASK_DEBUG` | `0` | 设为 `1` 时开启调试模式 |
-   | `SIM_STEP_INTERVAL` | `0.4` | 巡检线程每推进一格的秒数 |
+   | `SIM_STEP_INTERVAL` | `0.4` | 巡检/配送线程每推进一格的秒数 |
 
 ## 地图与仿真约定
 
@@ -54,12 +54,14 @@
 - 机器人初始位置为 `robot_start`，初始朝向 `N`，初始电量 100。
 - 障碍物以 `[x, y]` 列表保存在 `map.json`，A* 使用 4 邻域和曼哈顿启发式。
 - 传感器沿当前朝向最多扫描 5 格：遇到地图外返回 `boundary`，遇到障碍返回 `obstacle`，5 格内无阻挡返回 `clear` 且 `distance` 为 `null`。
-- 手动移动每成功一格电量减 1；巡检每推进一格同样减 1。
+- 手动移动每成功一格电量减 1；巡检和配送每推进一格同样减 1。
 - 巡检按 `patrol_points` 顺序逐段规划并拼接路径；任一段不可达时整体不启动，状态置为 `blocked`。
+- 地图固定 1 个揽收点 `pickup_point` 和 3 个收货点 `delivery_points`。下单后机器人先到揽收点取件（`picked`），再沿 A* 路径送达收货点（`delivered`）。
+- 取件点或收货点不可达时整体不启动，订单保持 `pending`，`reason` 给出具体不可达的地址。
 
 ## 接口验证示例
 
-所有接口返回 `{"code":0,"message":"ok","data":...}`；业务失败返回 HTTP 400，`code` 为 4000–4005。
+所有接口返回 `{"code":0,"message":"ok","data":...}`；业务失败返回 HTTP 400，`code` 为 4000–4007。
 
 ```bash
 # 健康检查
@@ -75,6 +77,11 @@ curl http://127.0.0.1:8000/api/robot
 curl -X POST http://127.0.0.1:8000/api/robot/command \
   -H "Content-Type: application/json" \
   -d '{"command":"move","direction":"right","steps":2}'
+
+# 下单配送：选择 1 号收货点
+curl -X POST http://127.0.0.1:8000/api/robot/command \
+  -H "Content-Type: application/json" \
+  -d '{"command":"create_order","delivery_index":1}'
 
 # 路径规划：到 (17, 10)
 curl "http://127.0.0.1:8000/api/robot/path?x=17&y=10"
@@ -107,9 +114,11 @@ curl -i "http://127.0.0.1:8000/api/robot/path?x=1.5&y=2"
 | 4000 | 不支持的指令或请求体不是 JSON 对象 |
 | 4001 | `direction` 非法 |
 | 4002 | `steps` 不是 1–20 的整数 |
-| 4003 | 移动受阻（越界、撞障碍或巡检进行中） |
+| 4003 | 移动受阻（越界、撞障碍或巡检/配送进行中） |
 | 4004 | 巡检点不可达 |
 | 4005 | `x`、`y` 不是整数 |
+| 4006 | `delivery_index` 不是有效的收货点编号 |
+| 4007 | 取件点或收货点不可达 |
 
 ## 构建与检查
 
@@ -120,7 +129,7 @@ curl -i "http://127.0.0.1:8000/api/robot/path?x=1.5&y=2"
   python -m pytest tests -q
   ```
 
-  预期结果为全部用例通过（当前 33 项）。
+  预期结果为全部用例通过（当前 44 项）。
 - 语法检查：
 
   ```bash

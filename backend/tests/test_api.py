@@ -48,10 +48,20 @@ def test_map_contract(client):
     assert body["message"] == "ok"
 
     data = body["data"]
-    assert set(data) == {"width", "height", "obstacles", "patrol_points", "robot_start"}
+    assert set(data) == {
+        "width",
+        "height",
+        "obstacles",
+        "patrol_points",
+        "pickup_point",
+        "delivery_points",
+        "robot_start",
+    }
     assert (data["width"], data["height"]) == (20, 12)
     assert len(data["obstacles"]) == 14
     assert data["patrol_points"] == [[2, 2], [17, 2], [17, 10], [2, 10]]
+    assert data["pickup_point"] == [2, 1]
+    assert data["delivery_points"] == [[18, 1], [18, 11], [2, 11]]
     assert data["robot_start"] == [1, 1]
 
 
@@ -69,11 +79,13 @@ def test_robot_contract(client):
         "reason",
         "patrol_progress",
         "sensor",
+        "delivery",
     }
     assert robot["heading"] == "N"
     assert robot["state"] == "idle"
     assert robot["patrol_progress"] == {"reached": 0, "total": 4}
     assert robot["sensor"] == {"front": "boundary", "distance": 2}
+    assert robot["delivery"] is None
 
 
 def test_move_success(client):
@@ -208,6 +220,117 @@ def test_patrol_unreachable_returns_4004(client, tmp_path):
     assert "巡检点 2" in body["message"]
     assert body["data"]["success"] is False
     assert body["data"]["robot"]["state"] == "blocked"
+
+
+def test_create_order_starts_delivery(client):
+    response = post_command(client, {"command": "create_order", "delivery_index": 1})
+    assert response.status_code == 200
+
+    body = response.get_json()
+    assert body["code"] == 0
+    assert body["data"]["success"] is True
+    robot = body["data"]["robot"]
+    assert robot["state"] == "delivering"
+    assert robot["delivery"] == {
+        "order_id": "D0001",
+        "pickup_point": [2, 1],
+        "delivery_point": [18, 1],
+        "status": "pending",
+        "progress": {"current": 0, "total": 17},
+    }
+
+    def delivered():
+        return client.get("/api/robot").get_json()["data"]["state"] == "delivered"
+
+    assert wait_until(delivered, timeout=5.0)
+    robot = client.get("/api/robot").get_json()["data"]
+    assert (robot["x"], robot["y"]) == (18, 1)
+    assert robot["delivery"]["status"] == "delivered"
+    assert robot["delivery"]["progress"] == {"current": 17, "total": 17}
+
+
+def test_create_order_rejects_invalid_delivery_index(client):
+    for index in (0, 4, 1.5, True, "1", None):
+        response = post_command(
+            client, {"command": "create_order", "delivery_index": index}
+        )
+        assert response.status_code == 400
+        assert response.get_json()["code"] == 4006
+
+    response = post_command(client, {"command": "create_order"})
+    assert response.status_code == 400
+    assert response.get_json()["code"] == 4006
+
+
+def test_create_order_unreachable_returns_4007(client, tmp_path):
+    config = {
+        "width": 6,
+        "height": 4,
+        "obstacles": [[4, 3], [5, 2]],
+        "patrol_points": [[1, 1]],
+        "pickup_point": [1, 0],
+        "delivery_points": [[5, 3], [2, 2], [3, 3]],
+        "robot_start": [0, 0],
+    }
+    map_path = tmp_path / "map.json"
+    map_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+
+    backend.sim.stop()
+    backend.sim = Simulation(map_path, step_interval=0.005)
+
+    response = post_command(client, {"command": "create_order", "delivery_index": 1})
+    assert response.status_code == 400
+
+    body = response.get_json()
+    assert body["code"] == 4007
+    assert "收货点 1" in body["message"]
+    assert "不可达" in body["message"]
+    assert body["data"]["success"] is False
+    robot = body["data"]["robot"]
+    assert robot["state"] == "blocked"
+    assert robot["delivery"]["status"] == "pending"
+    assert robot["delivery"]["progress"] == {"current": 0, "total": 0}
+
+
+def test_move_rejected_while_delivering(client):
+    assert post_command(
+        client, {"command": "create_order", "delivery_index": 3}
+    ).status_code == 200
+
+    response = post_command(
+        client, {"command": "move", "direction": "right", "steps": 1}
+    )
+    assert response.status_code == 400
+    body = response.get_json()
+    assert body["code"] == 4003
+    assert "快递配送进行中" in body["message"]
+
+
+def test_stop_delivery_restores_manual_control(client):
+    assert post_command(
+        client, {"command": "create_order", "delivery_index": 3}
+    ).status_code == 200
+
+    response = post_command(client, {"command": "stop"})
+    assert response.status_code == 200
+    assert response.get_json()["data"]["robot"]["state"] == "idle"
+
+    response = post_command(
+        client, {"command": "move", "direction": "right", "steps": 1}
+    )
+    assert response.status_code == 200
+
+
+def test_reset_clears_delivery(client):
+    assert post_command(
+        client, {"command": "create_order", "delivery_index": 3}
+    ).status_code == 200
+
+    response = post_command(client, {"command": "reset"})
+    assert response.status_code == 200
+    robot = response.get_json()["data"]["robot"]
+    assert robot["delivery"] is None
+    assert robot["state"] == "idle"
 
 
 def test_reset(client):
