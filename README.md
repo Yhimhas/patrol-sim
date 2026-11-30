@@ -28,7 +28,7 @@
 - 小组或个人: 罗德岛特勤小队
 - 项目简介: 用哈希表进行记忆的机器人巡检
 - 完成内容: 基础内容加上自动寻路，bfs和a*算法，哈希表。
-
+ 
 ### 部署信息
 - 镜像: ghcr.io/sdfdwrgwjwer/robot-inspection-simulator@sha256:dda909f5ab93ae44115ce6b769bd8fa5e720bc098f1a111e945f6224d4f186
 - 容器端口: 3000
