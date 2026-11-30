@@ -12,6 +12,9 @@ const REQUEST_TIMEOUT = 8000;
 const DEFAULT_MAP_SIZE = { width: 20, height: 12 };
 /** 已选收货点图钉颜色，与橙色巡检点、蓝色机器人区分 */
 const DELIVERY_PIN_COLOR = '#10b981';
+/** 动态障碍颜色，与深色静态障碍、橙色巡检点区分 */
+const DYNAMIC_OBSTACLE_COLOR = '#f97316';
+const DYNAMIC_OBSTACLE_STROKE = '#9a3412';
 /** 收货点坐标只接受十进制整数 */
 const INTEGER_PATTERN = /^[+-]?\d+$/;
 
@@ -102,6 +105,16 @@ const elements = {
     patrolTrack: document.getElementById('patrol-track'),
     patrolFill: document.getElementById('patrol-fill'),
     robotReason: document.getElementById('robot-reason'),
+    obstacleBlocked: document.getElementById('obstacle-blocked'),
+    obstaclesStatus: document.getElementById('obstacles-status'),
+    toggleObstaclesButton: document.getElementById('toggle-obstacles-button'),
+    patrolStats: document.getElementById('patrol-stats'),
+    patrolOrderMode: document.getElementById('patrol-order-mode'),
+    patrolOrder: document.getElementById('patrol-order'),
+    patrolSteps: document.getElementById('patrol-steps'),
+    patrolCompare: document.getElementById('patrol-compare'),
+    patrolTiming: document.getElementById('patrol-timing'),
+    patrolReplans: document.getElementById('patrol-replans'),
     sensorFront: document.getElementById('sensor-front'),
     sensorDistance: document.getElementById('sensor-distance'),
     deliveryPointSelect: document.getElementById('delivery-point'),
@@ -193,6 +206,19 @@ function normalizeMap(rawMap) {
     const deliveryPoints = Array.isArray(rawMap.delivery_points)
         ? rawMap.delivery_points.filter(isValidPoint).map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
         : [];
+    const dynamicObstacles = Array.isArray(rawMap.dynamic_obstacles)
+        ? rawMap.dynamic_obstacles
+            .filter((obstacle) => isPlainObject(obstacle))
+            .map((obstacle, index) => ({
+                id: typeof obstacle.id === 'string' && obstacle.id ? obstacle.id : `d${index + 1}`,
+                path: Array.isArray(obstacle.path)
+                    ? obstacle.path.filter(isValidPoint).map((point) => [Math.trunc(Number(point[0])), Math.trunc(Number(point[1]))])
+                    : [],
+                loop: obstacle.loop !== false,
+                speed: Number.isFinite(Number(obstacle.speed)) ? Number(obstacle.speed) : 1,
+            }))
+            .filter((obstacle) => obstacle.path.length > 0)
+        : [];
 
     // 后端优先返回 grid：1 表示障碍物，0 表示空地；没有 grid 时兼容旧的 obstacles 列表
     const rawGrid = Array.isArray(rawMap.grid) ? rawMap.grid : null;
@@ -231,6 +257,7 @@ function normalizeMap(rawMap) {
         patrolPoints,
         pickupPoint,
         deliveryPoints,
+        dynamicObstacles,
     };
 }
 
@@ -408,6 +435,88 @@ function drawObstacles(context, grid) {
             context.fillRect(pixelX, pixelY, size, size);
             context.strokeRect(pixelX + 0.5, pixelY + 0.5, size - 1, size - 1);
         });
+    });
+}
+
+function getDynamicObstacles() {
+    const live = state.robot && Array.isArray(state.robot.dynamic_obstacles)
+        ? state.robot.dynamic_obstacles
+        : [];
+    if (live.length > 0) {
+        return live;
+    }
+
+    // 机器人状态尚未返回时，用地图配置里的路径起点占位
+    const configured = state.map && Array.isArray(state.map.dynamicObstacles)
+        ? state.map.dynamicObstacles
+        : [];
+    return configured.map((obstacle) => {
+        const [x, y] = obstacle.path[0];
+        return { id: obstacle.id, x, y, heading: 'E', paused: false };
+    });
+}
+
+function drawDynamicObstacles(context, obstacles) {
+    if (!Array.isArray(obstacles) || obstacles.length === 0) {
+        return;
+    }
+
+    obstacles.forEach((obstacle) => {
+        const gridX = Number(obstacle.x);
+        const gridY = Number(obstacle.y);
+        if (!Number.isFinite(gridX) || !Number.isFinite(gridY)) {
+            return;
+        }
+
+        const pixelX = gridX * CELL + 4;
+        const pixelY = gridY * CELL + 4;
+        const size = CELL - 8;
+        const centerX = gridX * CELL + CELL / 2;
+        const centerY = gridY * CELL + CELL / 2;
+
+        context.save();
+
+        // 橙红色圆角方块，与深色静态障碍明显区分
+        context.beginPath();
+        if (typeof context.roundRect === 'function') {
+            context.roundRect(pixelX, pixelY, size, size, 6);
+        } else {
+            context.rect(pixelX, pixelY, size, size);
+        }
+        context.fillStyle = DYNAMIC_OBSTACLE_COLOR;
+        context.fill();
+        context.lineWidth = 2;
+        context.strokeStyle = DYNAMIC_OBSTACLE_STROKE;
+        context.stroke();
+
+        // 白色方向箭头：使用后端返回的 heading，缺省朝东
+        const [dx, dy] = HEADING_VECTORS[obstacle.heading] || HEADING_VECTORS.E;
+        const tipX = centerX + dx * CELL * 0.22;
+        const tipY = centerY + dy * CELL * 0.22;
+        const baseX = centerX - dx * CELL * 0.12;
+        const baseY = centerY - dy * CELL * 0.12;
+        const perpX = -dy * CELL * 0.12;
+        const perpY = dx * CELL * 0.12;
+
+        context.beginPath();
+        context.moveTo(tipX, tipY);
+        context.lineTo(baseX + perpX, baseY + perpY);
+        context.lineTo(baseX - perpX, baseY - perpY);
+        context.closePath();
+        context.fillStyle = '#ffffff';
+        context.fill();
+
+        // 暂停时加一条斜线，便于和移动中的障碍区分
+        if (obstacle.paused) {
+            context.beginPath();
+            context.moveTo(pixelX + 4, pixelY + size - 4);
+            context.lineTo(pixelX + size - 4, pixelY + 4);
+            context.strokeStyle = 'rgba(255, 255, 255, .9)';
+            context.lineWidth = 2;
+            context.stroke();
+        }
+
+        context.restore();
     });
 }
 
@@ -660,9 +769,10 @@ function drawScene() {
     const pixelWidth = map.width * CELL;
     const pixelHeight = map.height * CELL;
 
-    // 绘制顺序固定：背景 → 网格线 → 障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人 → 收货点图钉
+    // 绘制顺序固定：背景 → 网格线 → 静态障碍 → 动态障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人 → 收货点图钉
     drawBackgroundAndGrid(context, pixelWidth, pixelHeight, map.width, map.height);
     drawObstacles(context, map.grid);
+    drawDynamicObstacles(context, getDynamicObstacles());
     drawPatrolPoints(context, map.patrolPoints);
     drawDeliveryPoints(context, map.pickupPoint, map.deliveryPoints);
     drawPathPreview(context);
@@ -757,6 +867,41 @@ function updateDeliveryPanel(delivery) {
     elements.deliveryTrack.setAttribute('aria-valuenow', String(safeCurrent));
 }
 
+function updatePatrolStats(stats) {
+    if (!isPlainObject(stats)) {
+        elements.patrolStats.hidden = true;
+        return;
+    }
+
+    elements.patrolStats.hidden = false;
+
+    const mode = stats.order_mode === 'fixed' ? '固定顺序' : '优化顺序';
+    elements.patrolOrderMode.textContent = mode;
+
+    const order = Array.isArray(stats.order) ? stats.order : [];
+    elements.patrolOrder.textContent = order.length > 0
+        ? `访问顺序：${order.map((value) => formatNumber(value)).join(' → ')}`
+        : '访问顺序：--';
+
+    elements.patrolSteps.textContent = Number.isFinite(Number(stats.total_steps))
+        ? `总步数：${formatNumber(stats.total_steps)} 步`
+        : '总步数：--';
+
+    const fixedSteps = Number(stats.fixed_steps);
+    const optimizedSteps = Number(stats.optimized_steps);
+    elements.patrolCompare.textContent = Number.isFinite(fixedSteps) && Number.isFinite(optimizedSteps)
+        ? `顺序对比：固定 ${formatNumber(fixedSteps)} 步 / 优化 ${formatNumber(optimizedSteps)} 步`
+        : '顺序对比：--';
+
+    elements.patrolTiming.textContent = Number.isFinite(Number(stats.planning_ms))
+        ? `规划耗时：${formatNumber(stats.planning_ms)} ms`
+        : '规划耗时：--';
+
+    elements.patrolReplans.textContent = Number.isFinite(Number(stats.replans))
+        ? `重规划次数：${formatNumber(stats.replans)} 次`
+        : '重规划次数：--';
+}
+
 function updateRobotPanel(robot) {
     const robotX = Number(robot.x);
     const robotY = Number(robot.y);
@@ -769,6 +914,15 @@ function updateRobotPanel(robot) {
     elements.robotHeading.textContent = HEADING_LABELS[heading] || '未知';
     elements.robotState.textContent = STATE_LABELS[robotState] || '未知';
     elements.robotState.dataset.state = robotState;
+
+    const blocked = Boolean(robot.obstacle_blocked);
+    elements.obstacleBlocked.textContent = blocked ? '是' : '否';
+    elements.obstacleBlocked.dataset.blocked = String(blocked);
+
+    const paused = Boolean(robot.obstacles_paused);
+    elements.obstaclesStatus.textContent = paused ? '已暂停' : '移动中';
+    elements.obstaclesStatus.dataset.paused = String(paused);
+    elements.toggleObstaclesButton.textContent = paused ? '恢复障碍物' : '暂停障碍物';
 
     const battery = Number(robot.battery);
     if (Number.isFinite(battery)) {
@@ -816,6 +970,7 @@ function updateRobotPanel(robot) {
         elements.sensorDistance.textContent = '--';
     }
 
+    updatePatrolStats(robot.patrol_stats);
     updateDeliveryPanel(robot.delivery);
 }
 
@@ -1022,6 +1177,9 @@ function validateDeliveryTarget(x, y) {
     if (state.map.grid[y][x] === 1) {
         return { ok: false, message: `收货点 (${x}, ${y}) 位于障碍格，请重新选择` };
     }
+    if (getDynamicObstacles().some((obstacle) => Number(obstacle.x) === x && Number(obstacle.y) === y)) {
+        return { ok: false, message: `收货点 (${x}, ${y}) 当前有移动障碍物，请稍后再试` };
+    }
     return { ok: true, message: '' };
 }
 
@@ -1166,6 +1324,14 @@ function handleCreateOrder() {
     );
 }
 
+function handleToggleObstacles() {
+    const paused = Boolean(state.robot && state.robot.obstacles_paused);
+    sendCommand(
+        { command: paused ? 'resume_obstacles' : 'pause_obstacles' },
+        paused ? '动态障碍已恢复移动' : '动态障碍已暂停'
+    );
+}
+
 function handleStopPatrol() {
     sendCommand({ command: 'stop' }, '已停止当前任务');
 }
@@ -1304,6 +1470,8 @@ async function init() {
     setDeliveryError('');
     setDeliveryPickMode(false);
     elements.pathStatus.textContent = '尚未选择目标点';
+    elements.patrolStats.hidden = true;
+    elements.toggleObstaclesButton.textContent = '暂停障碍物';
     elements.mapMeta.textContent = '正在读取地图信息…';
     setControlsDisabled(true);
     setConnectionStatus('loading');
@@ -1353,6 +1521,7 @@ function bindEvents() {
     });
 
     elements.startPatrolButton.addEventListener('click', handleStartPatrol);
+    elements.toggleObstaclesButton.addEventListener('click', handleToggleObstacles);
     elements.deliveryPointSelect.addEventListener('change', handleDeliverySelectChange);
     elements.deliveryXInput.addEventListener('input', handleDeliveryCoordinateInput);
     elements.deliveryYInput.addEventListener('input', handleDeliveryCoordinateInput);

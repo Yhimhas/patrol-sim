@@ -64,6 +64,14 @@
                             <span>朝向</span>
                             <strong id="robot-heading">--</strong>
                         </div>
+                        <div class="summary-item">
+                            <span>被移动障碍阻断</span>
+                            <strong id="obstacle-blocked" data-blocked="false">否</strong>
+                        </div>
+                        <div class="summary-item">
+                            <span>障碍物状态</span>
+                            <strong id="obstacles-status" data-paused="false">移动中</strong>
+                        </div>
                     </div>
 
                     <div class="meter">
@@ -87,6 +95,18 @@
                     </div>
 
                     <p class="reason" id="robot-reason" hidden></p>
+
+                    <div class="patrol-stats" id="patrol-stats" hidden>
+                        <div class="stats-head">
+                            <span>巡检规划统计</span>
+                            <strong id="patrol-order-mode">--</strong>
+                        </div>
+                        <p class="stats-line" id="patrol-order">访问顺序：--</p>
+                        <p class="stats-line" id="patrol-steps">总步数：--</p>
+                        <p class="stats-line" id="patrol-compare">顺序对比：--</p>
+                        <p class="stats-line" id="patrol-timing">规划耗时：--</p>
+                        <p class="stats-line" id="patrol-replans">重规划次数：--</p>
+                    </div>
                 </section>
 
                 <section class="card sensor-card" aria-labelledby="sensor-title">
@@ -190,7 +210,7 @@
                     <div class="control-section">
                         <div class="control-head">
                             <span>巡检控制</span>
-                            <span class="control-note">按顺序访问巡检点</span>
+                            <span class="control-note">按规划顺序访问巡检点</span>
                         </div>
                         <div class="patrol-buttons" id="patrol-controls">
                             <button type="button" class="btn btn-primary" id="start-patrol-button" data-control-button>开始巡检</button>
@@ -198,12 +218,22 @@
                             <button type="button" class="btn btn-danger-ghost" id="reset-robot-button" data-control-button>复位</button>
                         </div>
                     </div>
+
+                    <div class="control-section">
+                        <div class="control-head">
+                            <span>动态障碍</span>
+                            <span class="control-note">暂停后障碍物停在原地</span>
+                        </div>
+                        <div class="obstacle-control">
+                            <button type="button" class="btn btn-obstacle" id="toggle-obstacles-button" data-control-button>暂停障碍物</button>
+                        </div>
+                    </div>
                 </section>
             </aside>
         </main>
 
         <footer class="page-footer">
-            <p>操作提示：点击方向键按设定步数移动机器人；巡检或配送过程中可随时点击「停止」；收货点可手动输入坐标、选择快捷点或点击「地图选点」后在地图上点选；点击地图其他格子可预览路径。</p>
+            <p>操作提示：点击方向键按设定步数移动机器人；巡检或配送过程中可随时点击「停止」；橙红色方块为移动障碍物，可点击「暂停障碍物 / 恢复」控制其移动；收货点可手动输入坐标、选择快捷点或点击「地图选点」后在地图上点选；点击地图其他格子可预览路径。</p>
         </footer>
     </div>
 

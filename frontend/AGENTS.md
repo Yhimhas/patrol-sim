@@ -31,8 +31,9 @@
 
 - 网格：20 列 × 12 行，单格 `CELL = 32` px，画布尺寸为 `width * CELL` × `height * CELL`。
 - 坐标：原点在左上角，`x` 向右增大、`y` 向下增大，一格为 1 单位；像素换算为 `x * CELL`、`y * CELL`。
-- 绘制顺序固定为：背景 → 网格线 → 障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人 → 已选收货点图钉。后画的覆盖先画的。
-- 障碍：深色方块（`#334155`），内缩 3px 绘制，与可通行区域明显区分。
+- 绘制顺序固定为：背景 → 网格线 → 静态障碍 → 动态障碍 → 巡检点 → 揽收/收货点 → 路径预览 → 机器人 → 已选收货点图钉。后画的覆盖先画的。
+- 静态障碍：深色方块（`#334155`），内缩 3px 绘制，与可通行区域明显区分。
+- 动态障碍：橙红色圆角方块（`#f97316`，描边 `#9a3412`），内缩 4px，中心画白色方向箭头；暂停时加一条白色斜线。位置来自 `GET /api/robot` 的 `dynamic_obstacles`，机器人状态未返回时用地图配置的 `path[0]` 占位。
 - 巡检点：橙色（`#f59e0b`）圆圈，半径 `CELL / 3`，圆心写 1、2、3… 序号，`textAlign = "center"`、`textBaseline = "middle"`。
 - 揽收点：青色（`#0d9488`）圆圈，圆心写「取」；收货点：蓝色（`#0ea5e9`）圆圈，圆心写「收1」「收2」「收3」。
 - 机器人：圆点 + 一条朝向短线。状态色固定映射：`idle` 蓝 `#2563eb`、`moving` 绿 `#059669`、`patrolling` 紫 `#7c3aed`、`delivering` 青 `#0891b2`、`delivered` 绿 `#059669`、`blocked` 红 `#dc2626`、`done` 绿 `#059669`。
@@ -47,12 +48,13 @@
 | 用途 | 请求 | 关键字段 |
 | --- | --- | --- |
 | 健康检查 | `GET /api/health` | `data.status` |
-| 获取地图 | `GET /api/map` | `width`、`height`、`obstacles`、`patrol_points`、`pickup_point`、`delivery_points`、`robot_start` |
-| 获取状态 | `GET /api/robot` | `x`、`y`、`heading`、`state`、`battery`、`reason`、`patrol_progress`、`sensor`、`delivery` |
+| 获取地图 | `GET /api/map` | `width`、`height`、`obstacles`、`patrol_points`、`pickup_point`、`delivery_points`、`robot_start`、`dynamic_obstacles` |
+| 获取状态 | `GET /api/robot` | `x`、`y`、`heading`、`state`、`battery`、`reason`、`patrol_progress`、`sensor`、`delivery`、`obstacle_blocked`、`obstacles_paused`、`dynamic_obstacles`、`patrol_stats` |
 | 手动控制 | `POST /api/robot/command` | `{"command":"move","direction":"up|down|left|right","steps":1-20}` |
 | 巡检控制 | `POST /api/robot/command` | `{"command":"start_patrol"}` / `{"command":"stop"}` / `{"command":"reset"}` |
 | 快递配送 | `POST /api/robot/command` | `{"command":"deliver","x":18,"y":11}` |
 | 兼容下单 | `POST /api/robot/command` | `{"command":"create_order","delivery_index":1-3}` |
+| 暂停/恢复障碍 | `POST /api/robot/command` | `{"command":"pause_obstacles"}` / `{"command":"resume_obstacles"}` |
 | 路径规划 | `GET /api/robot/path?x=&y=` | `reachable`、`path` |
 
 - 轮询间隔固定 400ms，只轮询 `GET /api/robot`。
@@ -78,18 +80,24 @@
 | `patrol_progress` | 显示「reached/total 个巡检点」 |
 | `delivery.status` | pending 待配送 / picked 已取件 / delivered 已签收 |
 | `delivery.progress` | 显示「current/total 步」 |
+| `obstacle_blocked` | `true` 显示「是」，`false` 显示「否」 |
+| `obstacles_paused` | `true` 显示「已暂停」，`false` 显示「移动中」；按钮文案在「暂停障碍物 / 恢复障碍物」之间切换 |
+| `dynamic_obstacles` | 实时位置 `{id,x,y,heading,paused}`，用于绘制橙红色方块和方向箭头 |
+| `patrol_stats` | 显示访问顺序、总步数、固定/优化顺序对比、规划耗时、重规划次数；为 `null` 时隐藏统计块 |
 ## 联调检查（每次改动后逐条确认）
 
-1. 打开页面能看到 20×12 网格、深色障碍、4 个橙色编号巡检点、蓝色机器人。
+1. 打开页面能看到 20×12 网格、深色静态障碍、橙红色动态障碍及方向箭头、4 个橙色编号巡检点、蓝色机器人。
 2. 点方向键机器人移动，位置、朝向、电量同步更新。
 3. 连续向上移动会提示「已到达地图边界」，机器人停在边界，不越界。
-4. 点击远处可通行格子出现蓝色虚线路径并提示步数；点击障碍格提示「不可达」。
-5. 点「开始巡检」机器人按 1→2→3→4 顺序走完，进度到 4/4，状态变「巡检完成」。
-6. 在「快递配送」面板选择快捷收货点，或在 `x`/`y` 输入合法坐标，地图立即出现绿色图钉和坐标文字；输入越界或障碍坐标时阻止下单并显示具体原因。
-7. 点「地图选点」后点击地图可通行格子，`x`/`y` 和绿色图钉同步更新；再次选择时旧图钉被替换。
-8. 点「下单配送」后包裹状态先变「已取件」再变「已签收」，配送进度走完，绿色图钉在轮询刷新和机器人移动过程中保持不变。
-9. 点「复位」机器人回到 (1,1)，电量恢复 100，订单清空。
-10. 开发者工具 Network 面板无 404、无未捕获异常；源码中 `grep -rn "localhost" frontend/` 无命中。
+4. 点击远处可通行格子出现蓝色虚线路径并提示步数；点击障碍格或动态障碍当前格提示「不可达」，路径会绕开动态障碍。
+5. 点「开始巡检」机器人按规划顺序走完，进度到 4/4，状态变「巡检完成」；状态面板显示访问顺序、总步数、固定/优化顺序对比、规划耗时和重规划次数。
+6. 巡检途中被橙红色动态障碍挡住时状态变「受阻」，原因显示「前方有移动障碍物，正在避让」；障碍移开后继续或重规划。
+7. 在「快递配送」面板选择快捷收货点，或在 `x`/`y` 输入合法坐标，地图立即出现绿色图钉和坐标文字；输入越界、静态障碍或动态障碍当前格时阻止下单并显示具体原因。
+8. 点「地图选点」后点击地图可通行格子，`x`/`y` 和绿色图钉同步更新；再次选择时旧图钉被替换。
+9. 点「下单配送」后包裹状态先变「已取件」再变「已签收」，配送进度走完，绿色图钉在轮询刷新和机器人移动过程中保持不变。
+10. 点「暂停障碍物」后橙红色障碍静止、按钮变「恢复障碍物」；点「恢复障碍物」后继续移动。
+11. 点「复位」机器人回到 (1,1)，电量恢复 100，订单清空，动态障碍回到路径起点。
+12. 开发者工具 Network 面板无 404、无未捕获异常；源码中 `grep -rn "localhost" frontend/` 无命中。
 
 ## 提交约定
 
