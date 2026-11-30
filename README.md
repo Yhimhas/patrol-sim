@@ -17,7 +17,7 @@
 - CI 使用 `GitHub Actions（npm ci + node --test + Docker 构建）` 运行自动检查。
 - Docker 部署使用 `Dockerfile（Ubuntu 22.04 + Node.js 24.11.1，GHCR 镜像）`。
  
-## 项目文档
+## 项目文档 
 
 - 了解功能范围和验收方式，见[项目需求](docs/01_项目需求.md)。
 - 查看模块职责和数据流向，见[项目架构与接口](docs/03_项目架构与接口.md)。
