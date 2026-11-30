@@ -29,5 +29,26 @@
     [18, 11],
     [2, 11]
   ],
-  "robot_start": [1, 1]
+  "robot_start": [1, 1],
+  "order_mode": "fixed",
+  "dynamic_obstacles": [
+    {
+      "id": "d1",
+      "path": [[3, 4], [4, 4], [5, 4], [6, 4]],
+      "loop": true,
+      "speed": 1.5
+    },
+    {
+      "id": "d2",
+      "path": [[9, 8], [9, 9], [9, 10], [10, 10], [11, 10]],
+      "loop": false,
+      "speed": 1
+    },
+    {
+      "id": "d3",
+      "path": [[13, 9], [14, 9], [15, 9], [16, 9]],
+      "loop": true,
+      "speed": 1.2
+    }
+  ]
 }

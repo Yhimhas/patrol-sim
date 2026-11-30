@@ -24,6 +24,8 @@ COMMAND_DELIVER = "deliver"
 COMMAND_CREATE_ORDER = "create_order"
 COMMAND_STOP = "stop"
 COMMAND_RESET = "reset"
+COMMAND_PAUSE_OBSTACLES = "pause_obstacles"
+COMMAND_RESUME_OBSTACLES = "resume_obstacles"
 SUPPORTED_COMMANDS = {
     COMMAND_MOVE,
     COMMAND_START_PATROL,
@@ -31,6 +33,8 @@ SUPPORTED_COMMANDS = {
     COMMAND_CREATE_ORDER,
     COMMAND_STOP,
     COMMAND_RESET,
+    COMMAND_PAUSE_OBSTACLES,
+    COMMAND_RESUME_OBSTACLES,
 }
 
 
@@ -154,6 +158,12 @@ def robot_command():
 
     if command == COMMAND_STOP:
         return ok({"success": True, "robot": sim.stop()})
+
+    if command == COMMAND_PAUSE_OBSTACLES:
+        return ok({"success": True, "robot": sim.pause_obstacles()})
+
+    if command == COMMAND_RESUME_OBSTACLES:
+        return ok({"success": True, "robot": sim.resume_obstacles()})
 
     # COMMAND_RESET
     return ok({"success": True, "robot": sim.reset()})

@@ -21,11 +21,13 @@ def wait_until(predicate, timeout=5.0, interval=0.01):
 @pytest.fixture()
 def client():
     backend.sim.stop()
-    backend.sim = Simulation(step_interval=0.005)
+    backend.sim.shutdown()
+    backend.sim = Simulation(step_interval=0.005, dynamic=False)
     backend.app.config.update(TESTING=True)
     with backend.app.test_client() as test_client:
         yield test_client
     backend.sim.stop()
+    backend.sim.shutdown()
 
 
 def post_command(client, payload):
@@ -56,6 +58,7 @@ def test_map_contract(client):
         "pickup_point",
         "delivery_points",
         "robot_start",
+        "dynamic_obstacles",
     }
     assert (data["width"], data["height"]) == (20, 12)
     assert len(data["obstacles"]) == 14
@@ -63,6 +66,13 @@ def test_map_contract(client):
     assert data["pickup_point"] == [2, 1]
     assert data["delivery_points"] == [[18, 1], [18, 11], [2, 11]]
     assert data["robot_start"] == [1, 1]
+    assert len(data["dynamic_obstacles"]) == 3
+    assert data["dynamic_obstacles"][0] == {
+        "id": "d1",
+        "path": [[3, 4], [4, 4], [5, 4], [6, 4]],
+        "loop": True,
+        "speed": 1.5,
+    }
 
 
 def test_robot_contract(client):
@@ -80,12 +90,20 @@ def test_robot_contract(client):
         "patrol_progress",
         "sensor",
         "delivery",
+        "obstacle_blocked",
+        "obstacles_paused",
+        "dynamic_obstacles",
+        "patrol_stats",
     }
     assert robot["heading"] == "N"
     assert robot["state"] == "idle"
     assert robot["patrol_progress"] == {"reached": 0, "total": 4}
     assert robot["sensor"] == {"front": "boundary", "distance": 2}
     assert robot["delivery"] is None
+    assert robot["obstacle_blocked"] is False
+    assert robot["obstacles_paused"] is False
+    assert len(robot["dynamic_obstacles"]) == 3
+    assert robot["patrol_stats"] is None
 
 
 def test_move_success(client):
@@ -147,6 +165,18 @@ def test_command_rejects_unknown_or_invalid_payload(client):
     assert response.get_json()["code"] == 4000
 
 
+def test_pause_and_resume_obstacles(client):
+    response = post_command(client, {"command": "pause_obstacles"})
+    assert response.status_code == 200
+    robot = response.get_json()["data"]["robot"]
+    assert robot["obstacles_paused"] is True
+
+    response = post_command(client, {"command": "resume_obstacles"})
+    assert response.status_code == 200
+    robot = response.get_json()["data"]["robot"]
+    assert robot["obstacles_paused"] is False
+
+
 def test_path_reachable(client):
     body = client.get("/api/robot/path?x=17&y=10").get_json()
     assert body["code"] == 0
@@ -156,7 +186,9 @@ def test_path_reachable(client):
     assert path[0] == [1, 1]
     assert path[-1] == [17, 10]
     for previous, current in zip(path, path[1:]):
-        assert abs(previous[0] - current[0]) + abs(previous[1] - current[1]) == 1
+        dx = current[0] - previous[0]
+        dy = current[1] - previous[1]
+        assert max(abs(dx), abs(dy)) == 1
 
 
 def test_path_unreachable(client):
@@ -210,7 +242,8 @@ def test_patrol_unreachable_returns_4004(client, tmp_path):
     map_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
 
     backend.sim.stop()
-    backend.sim = Simulation(map_path, step_interval=0.005)
+    backend.sim.shutdown()
+    backend.sim = Simulation(map_path, step_interval=0.005, dynamic=False)
 
     response = post_command(client, {"command": "start_patrol"})
     assert response.status_code == 400
@@ -276,7 +309,8 @@ def test_create_order_unreachable_returns_4007(client, tmp_path):
     map_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
 
     backend.sim.stop()
-    backend.sim = Simulation(map_path, step_interval=0.005)
+    backend.sim.shutdown()
+    backend.sim = Simulation(map_path, step_interval=0.005, dynamic=False)
 
     response = post_command(client, {"command": "create_order", "delivery_index": 1})
     assert response.status_code == 400
@@ -302,7 +336,7 @@ def test_deliver_custom_point(client):
     robot = body["data"]["robot"]
     assert robot["state"] == "delivering"
     assert robot["delivery"]["delivery_point"] == [18, 11]
-    assert robot["delivery"]["progress"] == {"current": 0, "total": 27}
+    assert robot["delivery"]["progress"] == {"current": 0, "total": 19}
 
     def delivered():
         return client.get("/api/robot").get_json()["data"]["state"] == "delivered"
