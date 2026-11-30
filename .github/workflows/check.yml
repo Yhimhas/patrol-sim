@@ -1,0 +1,17 @@
+name: Code Check
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安装依赖
+        run: pip install -r backend/requirements.txt
+      - name: 检查python语法
+        run: python -m py_compile backend/app.py backend/simulation.py
+      - name: 运行单元测试
+        run: python -m pytest backend/tests -q
