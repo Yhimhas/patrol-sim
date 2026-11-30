@@ -1,0 +1,39 @@
+name: Build & Push Docker image to GHCR
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  packages: write   # 权限：允许上传包到GHCR
+
+jobs:
+  build:
+    runs-on: ubuntu‑latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6
+
+      - name: Set up QEMU（跨架构编译）
+        uses: docker/setup‑qemu‑action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup‑buildx‑action@v4
+
+      - name: Login GHCR
+        uses: docker/login‑action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & Push linux/amd64镜像
+        uses: docker/build‑push‑action@v7
+        id: docker_build
+        with:
+          context: .
+          platforms: linux/amd64   # 文档硬性要求必须linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/patrol‑sim:latest
+          cache‑from: type=gha
+          cache‑to: type=gha,mode=max
