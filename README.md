@@ -30,7 +30,7 @@
 - 完成内容: 基础内容加上自动寻路，bfs和a*算法，哈希表。
 
 ### 部署信息
-- 镜像: ghcr.io/sdfdwrgwjwer/robot-inspection-simulator:v1@sha256:dda909f5ab93ae44115ce6b769bd8fa5e720bc098f1a111e945f6224d4f186
+- 镜像: ghcr.io/sdfdwrgwjwer/robot-inspection-simulator@sha256:dda909f5ab93ae44115ce6b769bd8fa5e720bc098f1a111e945f6224d4f186
 - 容器端口: 3000
 - 环境变量名称:无
 - 验证路径: /api/health
