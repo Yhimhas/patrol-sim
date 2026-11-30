@@ -2,52 +2,243 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>巡检仿真</title>
-    <style>
-        canvas{border:2px solid #333; background:#f5f5f5;}
-        button{padding:6px 12px; margin:3px;}
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="智能巡检机器人二维仿真系统，支持手动控制、自动巡检、状态监控与路径预览。">
+    <link rel="icon" href="data:,">
+    <title>智能巡检机器人二维仿真系统</title>
+    <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <h3>巡检机器人仿真</h3>
-    <canvas id="map" width="500" height="400"></canvas>
-    <div>
-        <button onclick="move('up')">上</button>
-        <button onclick="move('down')">下</button>
-        <button onclick="move('left')">左</button>
-        <button onclick="move('right')">右</button>
+    <div class="page">
+        <header class="site-header">
+            <div class="title-group">
+                <p class="eyebrow">智能巡检 · 二维仿真</p>
+                <h1>智能巡检机器人二维仿真系统</h1>
+                <p class="subtitle">查看厂区地图，手动控制机器人，启动自动巡检或快递配送，并实时观察运行状态、传感器与包裹数据。</p>
+            </div>
+            <div class="connection" id="connection" data-status="loading" role="status" aria-live="polite">
+                <span class="connection-dot" aria-hidden="true"></span>
+                <span id="connection-text">正在连接</span>
+            </div>
+        </header>
+
+        <main class="layout">
+            <section class="card map-card" aria-labelledby="map-title">
+                <div class="card-head map-card-head">
+                    <div>
+                        <h2 id="map-title">厂区地图</h2>
+                        <p class="card-subtitle" id="map-meta">20 × 12 网格 · 单格 32px</p>
+                    </div>
+                    <p class="hint">点击格子预览路径 · 绿色图钉=已选收货点</p>
+                </div>
+
+                <div class="map-shell">
+                    <canvas id="map" width="640" height="384" aria-label="二维厂区地图">
+                        当前浏览器不支持 Canvas，请使用较新的浏览器打开页面。
+                    </canvas>
+                    <div class="map-overlay" id="map-overlay" role="status" aria-live="polite">
+                        <p class="map-overlay-text" id="map-overlay-text">正在加载地图…</p>
+                        <button type="button" class="btn btn-primary" id="retry-button" hidden>重新加载</button>
+                    </div>
+                </div>
+
+                <div class="map-footer">
+                    <p class="path-status" id="path-status" role="status">尚未选择目标点</p>
+                    <button type="button" class="btn btn-ghost btn-small" id="clear-path-button">清除路径</button>
+                </div>
+            </section>
+
+            <aside class="side" aria-label="机器人状态与控制">
+                <section class="card status-card" aria-labelledby="status-title">
+                    <div class="card-head">
+                        <h2 id="status-title">机器人状态</h2>
+                        <span class="state-badge" id="robot-state" data-state="idle" aria-label="运行状态">待命</span>
+                    </div>
+
+                    <div class="summary-grid">
+                        <div class="summary-item">
+                            <span>位置</span>
+                            <strong id="robot-position">--</strong>
+                        </div>
+                        <div class="summary-item">
+                            <span>朝向</span>
+                            <strong id="robot-heading">--</strong>
+                        </div>
+                        <div class="summary-item">
+                            <span>被移动障碍阻断</span>
+                            <strong id="obstacle-blocked" data-blocked="false">否</strong>
+                        </div>
+                        <div class="summary-item">
+                            <span>障碍物状态</span>
+                            <strong id="obstacles-status" data-paused="false">移动中</strong>
+                        </div>
+                    </div>
+
+                    <div class="meter">
+                        <div class="meter-head">
+                            <span>电量</span>
+                            <strong id="robot-battery">--</strong>
+                        </div>
+                        <div class="meter-track" id="battery-track" role="progressbar" aria-label="电量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                            <div class="meter-fill battery-fill" id="battery-fill"></div>
+                        </div>
+                    </div>
+
+                    <div class="meter">
+                        <div class="meter-head">
+                            <span>巡检进度</span>
+                            <strong id="patrol-progress">--</strong>
+                        </div>
+                        <div class="meter-track" id="patrol-track" role="progressbar" aria-label="巡检进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                            <div class="meter-fill patrol-fill" id="patrol-fill"></div>
+                        </div>
+                    </div>
+
+                    <p class="reason" id="robot-reason" hidden></p>
+
+                    <div class="patrol-stats" id="patrol-stats" hidden>
+                        <div class="stats-head">
+                            <span>巡检规划统计</span>
+                            <strong id="patrol-order-mode">--</strong>
+                        </div>
+                        <p class="stats-line" id="patrol-order">访问顺序：--</p>
+                        <p class="stats-line" id="patrol-steps">总步数：--</p>
+                        <p class="stats-line" id="patrol-compare">顺序对比：--</p>
+                        <p class="stats-line" id="patrol-timing">规划耗时：--</p>
+                        <p class="stats-line" id="patrol-replans">重规划次数：--</p>
+                    </div>
+                </section>
+
+                <section class="card sensor-card" aria-labelledby="sensor-title">
+                    <div class="card-head">
+                        <h2 id="sensor-title">前方传感器</h2>
+                    </div>
+                    <div class="sensor-grid">
+                        <div class="sensor-item">
+                            <span class="sensor-label">前方状态</span>
+                            <strong class="sensor-value" id="sensor-front" data-front="clear">--</strong>
+                        </div>
+                        <div class="sensor-item">
+                            <span class="sensor-label">阻挡距离</span>
+                            <strong class="sensor-value" id="sensor-distance">--</strong>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="card delivery-card" aria-labelledby="delivery-title">
+                    <div class="card-head">
+                        <h2 id="delivery-title">快递配送</h2>
+                        <span class="state-badge delivery-badge" id="delivery-status" data-status="none">暂无订单</span>
+                    </div>
+
+                    <div class="delivery-form">
+                        <div class="delivery-field">
+                            <label for="delivery-point">快捷收货点</label>
+                            <select id="delivery-point" data-control-button aria-label="选择快捷收货点">
+                                <option value="">正在加载收货点…</option>
+                            </select>
+                        </div>
+
+                        <div class="delivery-coord-row">
+                            <div class="delivery-coord">
+                                <label for="delivery-x">收货点 x</label>
+                                <input id="delivery-x" type="number" min="0" step="1" inputmode="numeric" autocomplete="off" placeholder="0" data-control-button>
+                            </div>
+                            <div class="delivery-coord">
+                                <label for="delivery-y">收货点 y</label>
+                                <input id="delivery-y" type="number" min="0" step="1" inputmode="numeric" autocomplete="off" placeholder="0" data-control-button>
+                            </div>
+                            <button type="button" class="btn btn-secondary delivery-pick" id="delivery-pick-button" data-control-button aria-pressed="false">地图选点</button>
+                        </div>
+
+                        <p class="delivery-error" id="delivery-target-error" role="alert" hidden></p>
+
+                        <button type="button" class="btn btn-primary delivery-submit" id="create-order-button" data-control-button>下单配送</button>
+                    </div>
+
+                    <div class="delivery-grid">
+                        <div class="delivery-item">
+                            <span>订单号</span>
+                            <strong id="delivery-order-id">--</strong>
+                        </div>
+                        <div class="delivery-item">
+                            <span>取件点</span>
+                            <strong id="delivery-pickup">--</strong>
+                        </div>
+                        <div class="delivery-item">
+                            <span>收货点</span>
+                            <strong id="delivery-target">--</strong>
+                        </div>
+                    </div>
+
+                    <div class="meter">
+                        <div class="meter-head">
+                            <span>配送进度</span>
+                            <strong id="delivery-progress">--</strong>
+                        </div>
+                        <div class="meter-track" id="delivery-track" role="progressbar" aria-label="配送进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                            <div class="meter-fill delivery-fill" id="delivery-fill"></div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="card control-card" aria-labelledby="control-title">
+                    <div class="card-head">
+                        <h2 id="control-title">控制台</h2>
+                    </div>
+
+                    <div class="control-section">
+                        <div class="control-head">
+                            <span>手动移动</span>
+                            <span class="control-note">每次移动 1–20 格</span>
+                        </div>
+                        <div class="manual-layout" id="manual-controls">
+                            <div class="steps-field">
+                                <label for="steps">移动步数</label>
+                                <input id="steps" type="number" min="1" max="20" step="1" value="1" inputmode="numeric" autocomplete="off">
+                            </div>
+                            <div class="dpad" role="group" aria-label="手动移动方向">
+                                <button type="button" class="dpad-button dpad-up" data-direction="up" data-control-button aria-label="向上移动" title="向上移动">↑</button>
+                                <button type="button" class="dpad-button dpad-left" data-direction="left" data-control-button aria-label="向左移动" title="向左移动">←</button>
+                                <span class="dpad-center" aria-hidden="true">◎</span>
+                                <button type="button" class="dpad-button dpad-right" data-direction="right" data-control-button aria-label="向右移动" title="向右移动">→</button>
+                                <button type="button" class="dpad-button dpad-down" data-direction="down" data-control-button aria-label="向下移动" title="向下移动">↓</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="control-section">
+                        <div class="control-head">
+                            <span>巡检控制</span>
+                            <span class="control-note">按规划顺序访问巡检点</span>
+                        </div>
+                        <div class="patrol-buttons" id="patrol-controls">
+                            <button type="button" class="btn btn-primary" id="start-patrol-button" data-control-button>开始巡检</button>
+                            <button type="button" class="btn btn-secondary" id="stop-patrol-button" data-control-button>停止</button>
+                            <button type="button" class="btn btn-danger-ghost" id="reset-robot-button" data-control-button>复位</button>
+                        </div>
+                    </div>
+
+                    <div class="control-section">
+                        <div class="control-head">
+                            <span>动态障碍</span>
+                            <span class="control-note">暂停后障碍物停在原地</span>
+                        </div>
+                        <div class="obstacle-control">
+                            <button type="button" class="btn btn-obstacle" id="toggle-obstacles-button" data-control-button>暂停障碍物</button>
+                        </div>
+                    </div>
+                </section>
+            </aside>
+        </main>
+
+        <footer class="page-footer">
+            <p>操作提示：点击方向键按设定步数移动机器人；巡检或配送过程中可随时点击「停止」；橙红色方块为移动障碍物，可点击「暂停障碍物 / 恢复」控制其移动；收货点可手动输入坐标、选择快捷点或点击「地图选点」后在地图上点选；点击地图其他格子可预览路径。</p>
+        </footer>
     </div>
-    <div id="info">x=50 y=50 | 手动模式</div>
 
-    <script>
-        const canvas = document.getElementById("map");
-        const ctx = canvas.getContext("2d");
-        let robot = {x:50,y:50,size:20};
-        const baseUrl = "http://127.0.0.1:8000";
+    <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
-        function draw(){
-            ctx.clearRect(0,0,500,400);
-            //绘制障碍物
-            ctx.fillStyle="#666";
-            ctx.fillRect(150,100,80,60);
-            ctx.fillRect(300,200,70,90);
-            //绘制机器人蓝色方块
-            ctx.fillStyle="#2288dd";
-            ctx.fillRect(robot.x,robot.y,robot.size,robot.size);
-        }
-        draw();
-
-        async function move(dir){
-            const res = await fetch(baseUrl+"/api/move",{
-                method:"POST",
-                headers:{"Content-Type":"application/json"},
-                body:JSON.stringify({cmd:dir})
-            })
-            const d = await res.json();
-            robot.x = d.x; robot.y = d.y;
-            document.getElementById("info").innerText=`x=${robot.x} y=${robot.y} | 手动`;
-            draw();
-        }
-    </script>
+    <script src="app.js" defer></script>
 </body>
 </html>

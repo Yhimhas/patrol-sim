@@ -17,3 +17,24 @@ Desktop.ini
 *.p12
 *.pfx
 
+# Python缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# C语言编译产物
+*.o
+*.exe
+*.out
+
+# 日志文件
+*.log
+
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+
+
+
