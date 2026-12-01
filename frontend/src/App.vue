@@ -1,6 +1,9 @@
 <script setup>
 import { reactive, ref, onMounted, onUnmounted } from 'vue'
 
+// 生产构建走同源相对路径 /api；本地 dev 仍直连后端 8000
+const API_BASE = import.meta.env.DEV ? 'http://127.0.0.1:8000' : ''
+
 const cellSize = 36
 
 const map = reactive({
@@ -25,7 +28,7 @@ const sensorDistance = ref(null)
 
 const fetchSensorData = async () => {
 try {
-const res = await fetch("http://127.0.0.1:8000/api/sensors/front")
+const res = await fetch(`${API_BASE}/api/sensors/front`)
 const data = await res.json()
 sensorBlocked.value = data.blocked
 sensorDistance.value = data.distance
@@ -42,7 +45,7 @@ async function sendAction(action) {
 
   try {
     const response = await fetch(
-      'http://127.0.0.1:8000/api/robot/move',
+      `${API_BASE}/api/robot/move`,
       {
         method: 'POST',
         headers: {
@@ -61,7 +64,7 @@ async function sendAction(action) {
 
       // 拦截响应只有错误信息，需要另查机器人最新状态
       const stateResponse = await fetch(
-        'http://127.0.0.1:8000/api/robot',
+        `${API_BASE}/api/robot`,
       )
       if (!stateResponse.ok) {
         throw new Error('状态读取失败')
@@ -94,14 +97,14 @@ function turnRight() {
 
 async function loadData() {
   try {
-    const mapResponse = await fetch('http://127.0.0.1:8000/api/map')
+    const mapResponse = await fetch(`${API_BASE}/api/map`)
     if (!mapResponse.ok) {
       throw new Error('地图读取失败')
     }
     const mapData = await mapResponse.json()
     Object.assign(map, mapData)
 
-    const robotResponse = await fetch('http://127.0.0.1:8000/api/robot')
+    const robotResponse = await fetch(`${API_BASE}/api/robot`)
     if (!robotResponse.ok) {
       throw new Error('机器人状态读取失败')
     }
@@ -124,7 +127,7 @@ async function refreshRobot() {
 
   try {
     const response = await fetch(
-      'http://127.0.0.1:8000/api/robot',
+      `${API_BASE}/api/robot`,
     )
 
     if (!response.ok) {
@@ -177,7 +180,7 @@ function startPatrolPolling(total) {
     pending = true
 
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/patrol/progress')
+      const response = await fetch(`${API_BASE}/api/patrol/progress`)
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
 
       const progress = await response.json()
@@ -204,7 +207,7 @@ async function startPatrol() {
   patrolMessage.value = ''
 
   try {
-    const response = await fetch('http://127.0.0.1:8000/api/patrol/start', {
+    const response = await fetch(`${API_BASE}/api/patrol/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ points: patrolPoints }),
@@ -227,7 +230,7 @@ async function stopPatrol() {
   patrolMessage.value = ''
 
   try {
-    const response = await fetch('http://127.0.0.1:8000/api/patrol/stop', {
+    const response = await fetch(`${API_BASE}/api/patrol/stop`, {
       method: 'POST',
     })
 
